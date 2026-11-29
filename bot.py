@@ -6458,7 +6458,7 @@ def save_cards():
     folder_id = data.get("folder_id")
     # ★ 追加：デッキの説明欄（任意）。空文字は「未設定」としてNoneに揃える。
     # 文字数上限（Web側maxlength=300と揃える。直接APIを叩かれた場合の保険）
-    description = ((data.get("description") or "").strip()[:DESCRIPTION_MAX_LEN]) or None
+    description = ((data.get("description") if isinstance(data.get("description"), str) else "").strip()[:DESCRIPTION_MAX_LEN]) or None
     # ★ 注意：publisher_id/publisher_nicknameはあえてクライアント自己申告のまま
     #   信用している（ここをログインセッションの値で強制的に上書きすると、
     #   「他の人が公開したデッキに自分がカードを追加/編集しても、公開者表示は
@@ -6601,7 +6601,28 @@ def save_cards():
     import copy as _copy
     _META_KEYS = ("created_by_id", "created_by_nickname")
     def _card_core(cd):
-        return {k: v for k, v in cd.items() if k not in _META_KEYS}
+        # クライアントの cardToServerPayload と同じフィールド・既定値だけで比べる
+        # （保存済みデータとの形式差＝explanation無し/画像キー無し/旧correct_index等を
+        #   「変更」と誤検知しないため。前後の空白だけの違いも変更とみなさない）。
+        def _s(v):
+            return v.strip() if isinstance(v, str) else ("" if v is None else v)
+        def _l(v):
+            return [(_s(x) if isinstance(x, str) else x) for x in v] if isinstance(v, list) else []
+        t = cd.get("type") or card_type(cd)
+        sig = {"type": t, "question": _s(cd.get("question")), "answer": _s(cd.get("answer")),
+               "explanation": _s(cd.get("explanation")),
+               "imgs_q": cd.get("imgs_q") or [], "imgs_a": cd.get("imgs_a") or [], "imgs_e": cd.get("imgs_e") or []}
+        if t == "choice":
+            ci = cd.get("correct_indices")
+            if not isinstance(ci, list):
+                ci = [cd["correct_index"]] if isinstance(cd.get("correct_index"), int) else []
+            sig["choices"] = _l(cd.get("choices"))
+            sig["correct_indices"] = ci
+        elif t == "order":
+            sig["order_items"] = _l(cd.get("order_items"))
+            sig["order_distractors"] = _l(cd.get("order_distractors"))
+            sig["order_style"] = cd.get("order_style") or "list"
+        return sig
     _is_archive = bool((existing_data or {}).get("quiz_archive"))
     for i, c in enumerate(cards):
         if not isinstance(c, dict):
@@ -6612,10 +6633,7 @@ def save_cards():
             c["created_by_nickname"] = old_c.get("created_by_nickname")
             if not _is_archive:
                 _old_norm = _copy.deepcopy(old_c)
-                try:
-                    _normalize_card_for_save(_old_norm, i)
-                except Exception:
-                    pass
+                _normalize_card_for_save(_old_norm, i)  # 返り値(エラー文字列)は比較には不要
                 if _card_core(c) != _card_core(_old_norm):
                     c["created_by_id"] = _student_id
                     c["created_by_nickname"] = _nickname
@@ -6780,10 +6798,8 @@ def _deck_top_contributor(data):
         pub = data.get("published_by") or {}
         return pub.get("id"), pub.get("nickname")
     pub_id = (data.get("published_by") or {}).get("id")
-    best_id, best_count = None, -1
-    for cid, cnt in counts.items():
-        if cnt > best_count or (cnt == best_count and cid == pub_id):
-            best_id, best_count = cid, cnt
+    # 同数なら published_by を優先、それも無ければ id の小さい方（カードの並び順に依存させない）
+    best_id = max(counts, key=lambda k: (counts[k], k == pub_id, [-ord(ch) for ch in str(k)]))
     return best_id, nick_by_id.get(best_id)
 
 def _deck_owner(guild_id, filename):
@@ -11601,7 +11617,7 @@ def save_folder():
     name      = (data.get("name") or "").strip()
     parent_id = data.get("parent_id")
     # ★ 追加：フォルダの説明欄（任意）。空文字は「未設定」としてNoneに揃える。
-    description = ((data.get("description") or "").strip()[:DESCRIPTION_MAX_LEN]) or None
+    description = ((data.get("description") if isinstance(data.get("description"), str) else "").strip()[:DESCRIPTION_MAX_LEN]) or None
 
     if not name:
         return jsonify({"ok": False, "error": "name は必須です"})
