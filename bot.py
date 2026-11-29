@@ -126,6 +126,7 @@ NO_CACHE_PATHS = {
     #   返り続けていた可能性が高い）。list_logsも同じページ（予定管理）
     #   の隣のタブで使われる同種のAPIなので、念のため一緒に追加する。
     "/list_schedule",
+    "/card_comments",  # ★ 追加（2026/11/29）：コメントは投稿のたびに変わるのでキャッシュさせない
     "/list_logs",
     # ★ 追加（2026/08/24）：「予定一覧以外はサーバー参加済みログイン
     #   ユーザー限定」の方針変更で新たにログイン必須化した閲覧系APIも、
@@ -6922,6 +6923,12 @@ def _delete_card_deck_file(guild_id, filename, actor_nickname, approval_note=Non
     except OSError:
         pass
 
+    # ★ 追加（2026/11/29）：カードへのコメントも一緒に消す
+    try:
+        os.remove(_data_path(card_comments_filename(filename)))
+    except OSError:
+        pass
+
     # ★ 索引ファイルからも削除する
     index_change = None
     try:
@@ -10133,6 +10140,156 @@ def cardmaker_choice_cache():
 def _is_safe_deck_filename(filename):
     return bool(filename) and filename.endswith(".json") \
         and "/" not in filename and "\\" not in filename and ".." not in filename
+
+# ================================
+#  ★ 追加（2026/11/29）：カードへのコメント（Instagram風の一言コメント）
+#  ─────────────────────────────
+#  解説表示中のカードに、問題へのツッコミ・ふざけた一言を残せる。プレイ中は
+#  Web側（Cardmaker.js）が右下に最新数件を吹き出しで流す。
+#  ・公開済みデッキ（サーバー上にfilenameがあるもの）だけが対象。
+#  ・デッキごとに card_comments_<デッキのfilename> へ保存（直下の*.jsonなので
+#    バックアップ対象にも自動で入る。デッキ削除時に一緒に消す）。
+#  ・「誰が言ったか」はニックネームで見せる。学籍番号（student_id）は内部の
+#    本人確認（自分のコメントだけ削除できる）にだけ使い、クライアントへは返さない。
+#  ・運用ログ（system_log）には出さない：カードをめくるたびに読み込まれる
+#    高頻度なUI寄りの機能で、1件ずつ全員向けのログに流すとノイズになるため。
+# ================================
+CARD_COMMENT_MAX_LEN = 100        # 1件の最大文字数
+CARD_COMMENT_MAX_PER_CARD = 60    # 1カードに残す最大件数（超えたら古い順に捨てる）
+CARD_COMMENT_MIN_INTERVAL_SEC = 2 # 同じ人の連投間隔（デッキ内）
+
+def card_comments_filename(deck_filename):
+    return f"card_comments_{deck_filename}"
+
+def _card_comments_public(entries, student_id):
+    return [
+        {"id": e.get("id"), "nickname": e.get("nickname") or "名無し",
+         "text": e.get("text", ""), "mine": e.get("sid") == student_id}
+        for e in entries if isinstance(e, dict)
+    ]
+
+@app.route("/card_comments", methods=["GET"])
+def card_comments_get():
+    """指定デッキの、全カード分のコメントを返す（{card_key: [{id,nickname,text,mine}, ...]}）。"""
+    guild_id, student_id, err = require_member_session_get()
+    if err:
+        return err
+    filename = request.args.get("filename")
+    if not _is_safe_deck_filename(filename):
+        return jsonify({"ok": False, "error": "invalid_filename"})
+    deck, _ = get_card_file_for_guild(filename, guild_id)
+    if deck is None:
+        return jsonify({"ok": False, "error": "deck_not_found"})
+    data, _ = local_get(card_comments_filename(filename))
+    cards = data.get("cards") if isinstance(data, dict) else None
+    if not isinstance(cards, dict):
+        cards = {}
+    return jsonify({"ok": True, "comments": {
+        k: _card_comments_public(v, student_id) for k, v in cards.items() if isinstance(v, list)
+    }})
+
+@app.route("/add_card_comment", methods=["POST"])
+def add_card_comment():
+    data = request.json or {}
+    guild_id, student_id, nickname, err = require_login_json(data)
+    if err:
+        return err
+    filename = data.get("filename")
+    card_key = data.get("card_key")
+    text = data.get("text")
+    if not _is_safe_deck_filename(filename):
+        return jsonify({"ok": False, "error": "invalid_filename"})
+    if not isinstance(card_key, str) or not card_key or len(card_key) > 200:
+        return jsonify({"ok": False, "error": "invalid_card_key"})
+    if not isinstance(text, str):
+        return jsonify({"ok": False, "error": "empty_text"})
+    # 改行・制御文字は半角スペースに潰して1行にする
+    import unicodedata
+    # 双方向制御・ゼロ幅などの不可視文字（Cf）は表示偽装に使えるので落とす
+    text = "".join("" if unicodedata.category(ch) == "Cf" else (" " if (ch.isspace() or ord(ch) < 32) else ch) for ch in text).strip()
+    if not text:
+        return jsonify({"ok": False, "error": "empty_text"})
+    text = text[:CARD_COMMENT_MAX_LEN]
+    deck, _ = get_card_file_for_guild(filename, guild_id)
+    if deck is None:
+        return jsonify({"ok": False, "error": "deck_not_found"})
+    # card_keyはデッキ内のカードid、またはidの無い古いカード用のハッシュ形式（h_...）だけ受け付ける
+    deck_ids = {c.get("id") for c in (deck.get("cards") or []) if isinstance(c, dict)}
+    if card_key not in deck_ids and not re.fullmatch(r"h_[0-9a-z\-]{1,16}", card_key):
+        return jsonify({"ok": False, "error": "invalid_card_key"})
+
+    cfile = card_comments_filename(filename)
+    now = time.time()
+    entry = {"id": secrets.token_hex(6), "sid": student_id,
+             "nickname": nickname or "名無し", "text": text, "t": now}
+    try:
+        for _ in range(4):
+            cdata, sha = local_get(cfile)
+            if not isinstance(cdata, dict) or not isinstance(cdata.get("cards"), dict):
+                cdata = {"cards": {}}
+            # 連投制限：このデッキ内で、同じ人の直近のコメントから一定時間は受け付けない
+            last = max((e.get("t", 0) for lst in cdata["cards"].values() if isinstance(lst, list)
+                        for e in lst if isinstance(e, dict) and e.get("sid") == student_id), default=0)
+            if now - last < CARD_COMMENT_MIN_INTERVAL_SEC:
+                return jsonify({"ok": False, "error": "too_fast"})
+            lst = cdata["cards"].get(card_key)
+            if not isinstance(lst, list):
+                if len(cdata["cards"]) >= 2000:
+                    return jsonify({"ok": False, "error": "too_many"})
+                lst = []
+            lst.append(entry)
+            cdata["cards"][card_key] = lst[-CARD_COMMENT_MAX_PER_CARD:]
+            try:
+                local_put_cas(cfile, cdata, sha)
+                break
+            except DataWriteError:
+                continue
+        else:
+            return jsonify({"ok": False, "error": "write_conflict"})
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+    return jsonify({"ok": True, "comments": _card_comments_public(cdata["cards"][card_key], student_id)})
+
+@app.route("/delete_card_comment", methods=["POST"])
+def delete_card_comment():
+    """自分のコメントだけ削除できる。"""
+    data = request.json or {}
+    guild_id, student_id, _nickname, err = require_login_json(data)
+    if err:
+        return err
+    filename = data.get("filename")
+    card_key = data.get("card_key")
+    comment_id = data.get("comment_id")
+    if not _is_safe_deck_filename(filename) or not isinstance(card_key, str) or not isinstance(comment_id, str):
+        return jsonify({"ok": False, "error": "invalid_request"})
+    deck, _ = get_card_file_for_guild(filename, guild_id)
+    if deck is None:
+        return jsonify({"ok": False, "error": "deck_not_found"})
+    cfile = card_comments_filename(filename)
+    try:
+        for _ in range(4):
+            cdata, sha = local_get(cfile)
+            lst = cdata.get("cards", {}).get(card_key) if isinstance(cdata, dict) else None
+            if not isinstance(lst, list):
+                return jsonify({"ok": True, "comments": []})
+            target = next((e for e in lst if isinstance(e, dict) and e.get("id") == comment_id), None)
+            if target is None:
+                return jsonify({"ok": True, "comments": _card_comments_public(lst, student_id)})
+            if target.get("sid") != student_id:
+                return jsonify({"ok": False, "error": "not_yours"})
+            cdata["cards"][card_key] = [e for e in lst if e is not target]
+            if not cdata["cards"][card_key]:
+                cdata["cards"].pop(card_key, None)
+            try:
+                local_put_cas(cfile, cdata, sha)
+                break
+            except DataWriteError:
+                continue
+        else:
+            return jsonify({"ok": False, "error": "write_conflict"})
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+    return jsonify({"ok": True, "comments": _card_comments_public(cdata["cards"].get(card_key, []), student_id)})
 
 @app.route("/quiz_list_rooms", methods=["GET"])
 def quiz_list_rooms():
