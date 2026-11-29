@@ -6457,7 +6457,8 @@ def save_cards():
     subject  = data.get("subject")
     folder_id = data.get("folder_id")
     # ★ 追加：デッキの説明欄（任意）。空文字は「未設定」としてNoneに揃える。
-    description = (data.get("description") or "").strip() or None
+    # 文字数上限（Web側maxlength=300と揃える。直接APIを叩かれた場合の保険）
+    description = ((data.get("description") or "").strip()[:DESCRIPTION_MAX_LEN]) or None
     # ★ 注意：publisher_id/publisher_nicknameはあえてクライアント自己申告のまま
     #   信用している（ここをログインセッションの値で強制的に上書きすると、
     #   「他の人が公開したデッキに自分がカードを追加/編集しても、公開者表示は
@@ -6592,6 +6593,15 @@ def save_cards():
     choice_mode = True if (cards and all(card_type(c) == "choice" for c in cards)) else None
     kanji_mode = kanji_mode and not choice_mode  # ★ 全カード選択式なら漢字デッキ（手書き）とは両立しない
 
+    # ★ 追加（2026/11/29）：1回の保存で「追加＋内容変更」したカードが全カードの過半数を
+    #   超えたら、そのカードの作成者を今回の保存者に付け替える（＝デッキの所有者が移る）。
+    #   変更カードが過半数＝保存者の持ち分が必ず最多になるので、_deck_top_contributor が
+    #   自然にその人を返す。過半数に届かない編集では従来通り作成者は変わらない。
+    #   クイズ過去問（編集不可）は対象外。
+    _META_KEYS = ("created_by_id", "created_by_nickname")
+    def _card_core(cd):
+        return {k: v for k, v in cd.items() if k not in _META_KEYS}
+    _changed = []
     for c in cards:
         if not isinstance(c, dict):
             continue
@@ -6599,7 +6609,16 @@ def save_cards():
         if old_c and old_c.get("created_by_id"):
             c["created_by_id"] = old_c.get("created_by_id")
             c["created_by_nickname"] = old_c.get("created_by_nickname")
+            if _card_core(c) != _card_core(old_c):
+                _changed.append(c)
         else:
+            c["created_by_id"] = _student_id
+            c["created_by_nickname"] = _nickname
+            if existing_cards_by_id:
+                _changed.append(c)
+    if (existing_cards_by_id and not (existing_data or {}).get("quiz_archive")
+            and cards and len(_changed) * 2 > len(cards)):
+        for c in _changed:
             c["created_by_id"] = _student_id
             c["created_by_nickname"] = _nickname
 
@@ -10148,6 +10167,7 @@ def _is_safe_deck_filename(filename):
 #  ・運用ログ（system_log）には出さない：カードをめくるたびに読み込まれる
 #    高頻度なUI寄りの機能で、1件ずつ全員向けのログに流すとノイズになるため。
 # ================================
+DESCRIPTION_MAX_LEN = 300         # デッキ／フォルダの説明欄の最大文字数（Web側maxlengthと同じ）
 CARD_COMMENT_MAX_LEN = 100        # 1件の最大文字数
 CARD_COMMENT_MAX_PER_CARD = 60    # 1カードに残す最大件数（超えたら古い順に捨てる）
 CARD_COMMENT_MIN_INTERVAL_SEC = 2 # 同じ人の連投間隔（デッキ内）
@@ -11580,7 +11600,7 @@ def save_folder():
     name      = (data.get("name") or "").strip()
     parent_id = data.get("parent_id")
     # ★ 追加：フォルダの説明欄（任意）。空文字は「未設定」としてNoneに揃える。
-    description = (data.get("description") or "").strip() or None
+    description = ((data.get("description") or "").strip()[:DESCRIPTION_MAX_LEN]) or None
 
     if not name:
         return jsonify({"ok": False, "error": "name は必須です"})
