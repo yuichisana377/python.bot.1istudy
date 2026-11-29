@@ -1208,6 +1208,7 @@ def timer_resume():
     new_entry["run_start_epoch"] = now_ms
     new_entry["state"] = "running"
     new_entry.pop("pause_reason", None)
+    new_entry.pop("card_demoted", None)
     if "next_checkpoint_sec" not in new_entry:
         # ★ 古い形式のデータ互換用（次のチェックポイントが無ければ現在値+3時間に設定）
         new_entry["next_checkpoint_sec"] = (new_entry.get("accumulated_sec", 0) or 0) + TIMER_CHECKPOINT_SEC
@@ -1394,6 +1395,7 @@ def _demote_orphan_card_pause(guild_id, student_id):
     if t and t.get("state") == "paused" and t.get("pause_reason") == "card":
         t = dict(t)
         t["pause_reason"] = "manual"
+        t["card_demoted"] = True  # カード都合で止まっていた目印（次のカードプレイ開始時に再び引き受ける）
         t["paused_at"] = int(time.time() * 1000)
         timers[student_id] = t
         save_study_timers(guild_id, timers)
@@ -1493,6 +1495,17 @@ def card_play_start():
             new_entry["paused_at"] = now_ms
             new_entry.pop("pause_hide_ts", None)
             new_entry.pop("pause_seg_ms", None)
+            timers[student_id] = new_entry
+            try:
+                save_study_timers(guild_id, timers)
+            except DataWriteError as e:
+                return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+            paused_timer_id = entry.get("created_at")
+        elif entry and entry.get("state") == "paused" and entry.get("pause_reason") == "manual" and entry.get("card_demoted"):
+            # 画面を離れている間に定期処理で通常の一時停止に戻された勉強タイマーを、再びカードプレイ用に引き受ける
+            new_entry = dict(entry)
+            new_entry["pause_reason"] = "card"
+            new_entry.pop("card_demoted", None)
             timers[student_id] = new_entry
             try:
                 save_study_timers(guild_id, timers)
