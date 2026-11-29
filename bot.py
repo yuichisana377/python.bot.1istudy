@@ -987,7 +987,8 @@ def _finalize_study_timer(entry, now_ms):
     # ★ 一時停止のまま長時間放置されたものは破棄（paused_atが無い古い形式は判断できないので残す）
     if state == "paused":
         pa = entry.get("paused_at")
-        if isinstance(pa, (int, float)) and now_ms - pa > TIMER_STALE_PAUSE_SEC * 1000:
+        # ★ CardMakerのプレイ中に止めた分(pause_reason=="card")は、プレイが長引いても破棄しない（終了時に再開される）
+        if isinstance(pa, (int, float)) and entry.get("pause_reason") != "card" and now_ms - pa > TIMER_STALE_PAUSE_SEC * 1000:
             print(f"[INFO] 一時停止のまま放置された勉強タイマーを破棄しました（累計{entry.get('accumulated_sec', 0)}秒）")
             return None, None
     return entry, None
@@ -1089,6 +1090,13 @@ def timer_start():
     if err:
         return err
 
+    # ★ 追加（2026/11/29）：カードプレイ中なら先に確定する（同じ時間の二重計測防止）。
+    #   カードプレイで止めていたタイマーはここで再開されるので、下の処理では「合流」になる。
+    try:
+        _finalize_card_session(guild_id, student_id)
+    except DataWriteError as e:
+        return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+
     timers, entry = _sync_timer_entry(guild_id, student_id)
     now_ms = int(time.time() * 1000)
 
@@ -1160,6 +1168,14 @@ def timer_resume():
     guild_id, student_id, err = _timer_auth_from_json()
     if err:
         return err
+
+    # ★ 追加（2026/11/29）：カードプレイ中なら先に確定する（同じ時間の二重計測防止）。
+    #   タイマーの再開はこの後の通常処理に任せる（resume_timer=False。ここで再開すると
+    #   下で「not_paused」扱いになってしまうため）。
+    try:
+        _finalize_card_session(guild_id, student_id, resume_timer=False)
+    except DataWriteError as e:
+        return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
 
     timers, entry = _sync_timer_entry(guild_id, student_id)
     if not entry or entry.get("state") != "paused" or (request.get_json(silent=True) or {}).get("timer_id") not in (None, entry.get("created_at")):  # timer_id不一致=別の計測
@@ -1246,13 +1262,352 @@ def studying_now():
     nickname_map = {u.get("id"): u.get("nickname") for u in load_users(guild_id)}
     now_ms = int(time.time() * 1000)
 
+    # ★ 追加（2026/11/29）：CardMakerでプレイ中（走行中かつ心拍が途絶えていない）の人も載せる。
+    #   同じ人が勉強タイマー側にも居たら重複させず、カード側を優先する。
+    card_sessions = load_card_sessions(guild_id)
+    card_studying = []
+    for sid, sess in card_sessions.items():
+        if not isinstance(sess, dict) or sess.get("run_start_ms") is None:
+            continue
+        lb = sess.get("last_beat_ms")
+        if isinstance(lb, (int, float)) and now_ms - lb <= CARD_BEAT_STALE_MS:
+            card_studying.append({"student_id": sid, "nickname": nickname_map.get(sid, sid), "kind": "card", "title": sess.get("title") or ""})
+    card_ids = {c["student_id"] for c in card_studying}
+
     studying = []
     for sid, entry in timers.items():
+        if sid in card_ids:
+            continue
         current, _notify_kind = _finalize_study_timer(entry, now_ms)
         if current and current.get("state") == "running":
             studying.append({"student_id": sid, "nickname": nickname_map.get(sid, sid)})
+    studying.extend(card_studying)
 
     return jsonify({"ok": True, "studying": studying})
+
+# ================================
+#  ★ 追加（2026/11/29）：カードプレイ専用タイマー（CardMaker）
+#  ─────────────────────────────
+#  CardMakerでデッキ/フォルダをプレイしている時間を、勉強タイマー（study_timers）とは
+#  完全に別のカウントで測り、終了（または画面を閉じたまま心拍が途絶えた）時点で
+#  勉強ログ（source:"card"）へ即保存する。プレイ中は勉強タイマーを一時停止し
+#  （pause_reason="card"）、終了後に「そのとき止めた計測のまま」なら自動で再開する。
+#  時間はサーバー時計だけで数え、クライアントから所要時間は一切受け取らない（水増し防止）。
+#
+#  card_sessions_{guild_id}.json:
+#    { student_id: { id, title, subject, accumulated_sec, run_start_ms(一時停止中はNone),
+#                    last_beat_ms, paused_at_ms(一時停止した時刻。走行中はNone),
+#                    paused_timer_id(止めた勉強タイマーのcreated_at。無ければNone), created_at } }
+# ================================
+CARD_BEAT_STALE_MS = 2 * 60 * 1000   # 走行中なのに心拍がこれ以上途絶えたら「閉じた」とみなす
+CARD_PAUSE_STALE_MS = 3 * 60 * 1000  # 一時停止のままこれ以上再開されなければ確定する
+CARD_DEFAULT_SUBJECT = "CardMaker"
+CARD_TITLE_MAX_LEN = 100
+CARD_SUBJECT_MAX_LEN = 50
+# ★ 読む→書くを1件ずつにする専用ロック（end と sweeper の同時確定で二重保存しないため）。
+#   ロックの取得順は必ず「_CARD_SESSION_LOCK → _STUDY_LOG_LOCK」（逆順で取る箇所は作らない）。
+_CARD_SESSION_LOCK = _threading.RLock()
+
+def load_card_sessions(guild_id: int) -> dict:
+    data, _ = local_get(f"card_sessions_{guild_id}.json")
+    return data if isinstance(data, dict) else {}
+
+def save_card_sessions(guild_id: int, sessions: dict, sha=None):
+    if sha is None:
+        _, sha = local_get(f"card_sessions_{guild_id}.json")
+    local_put(f"card_sessions_{guild_id}.json", sessions, sha)
+    notify_change(guild_id)  # 「現在学習中」一覧の更新通知
+
+def _card_session_elapsed_sec(sess, end_ms):
+    """累計秒（走行中なら run_start_ms〜end_ms を加算）。end_ms が run_start より前なら加算しない。"""
+    acc = sess.get("accumulated_sec", 0) or 0
+    rs = sess.get("run_start_ms")
+    if isinstance(rs, (int, float)):
+        acc += max(0, end_ms - rs) / 1000.0
+    return acc
+
+def _card_implicit_end_ms(sess, now_ms):
+    """明示的な終了以外（新規開始・勉強タイマー操作・遅れて届いた一時停止など）で区間を閉じるときの終了時刻。
+    心拍が途絶えていた分は数えない（最後の心拍＋猶予まで）。"""
+    lb = sess.get("last_beat_ms")
+    if isinstance(lb, (int, float)):
+        return min(now_ms, int(lb) + CARD_BEAT_STALE_MS)
+    return now_ms
+
+def _resume_timer_paused_by_card(guild_id, student_id, paused_timer_id, now_ms):
+    """カードプレイ開始時に止めた勉強タイマーを、まだ「そのとき止めたまま」なら素直に再開する。
+    ユーザーが途中で手動停止/再開/別計測にしていたら触らない。戻り値: 再開したらTrue。"""
+    if paused_timer_id is None:
+        return False
+    timers = load_study_timers(guild_id)
+    t = timers.get(student_id)
+    if not t or t.get("state") != "paused" or t.get("pause_reason") != "card" or t.get("created_at") != paused_timer_id:
+        return False
+    new_t = dict(t)
+    for k in ("paused_at", "pause_hide_ts", "pause_seg_ms", "pause_reason"):
+        new_t.pop(k, None)
+    new_t["run_start_epoch"] = now_ms
+    new_t["state"] = "running"
+    if "next_checkpoint_sec" not in new_t:
+        new_t["next_checkpoint_sec"] = (new_t.get("accumulated_sec", 0) or 0) + TIMER_CHECKPOINT_SEC
+    timers[student_id] = new_t
+    save_study_timers(guild_id, timers)
+    return True
+
+def _record_card_study_log(guild_id, student_id, sess, minutes):
+    """勉強ログへ1件追加＋ポイント加算（_record_quiz_study_time_unlocked と同じ流儀）。"""
+    user = find_user(guild_id, student_id)
+    if not user:
+        return False
+    with _STUDY_LOG_LOCK:
+        now_jst = datetime.now(JST)
+        logs = load_study_logs(guild_id)
+        pts = load_points(guild_id)
+        logs.append({
+            "date": now_jst.strftime("%Y-%m-%d"),
+            "time": now_jst.strftime("%Y-%m-%d %H:%M:%S"),
+            "subject": sess.get("subject") or CARD_DEFAULT_SUBJECT,
+            "minutes": minutes,
+            "memo": f"CardMaker「{sess.get('title') or ''}」をプレイ",
+            "student_id": student_id,
+            "nickname": user["nickname"],
+            "source": "card",
+        })
+        pts[student_id] = pts.get(student_id, 0) + minutes // 5
+        save_study_logs(guild_id, logs)
+        save_points(guild_id, pts)
+    return True
+
+def _finalize_card_session_unlocked(guild_id, student_id, end_ms=None, implicit=True, resume_timer=True):
+    """
+    ★ _CARD_SESSION_LOCK を保持した状態で呼ぶこと。その人のカードセッションを確定する（冪等）。
+    ・先にセッションを pop して保存してから勉強ログを書く（同時に確定が走っても二重保存しない）
+    ・end_ms 未指定なら now（implicit=True なら最後の心拍＋猶予で頭打ち）
+    ・1分未満は保存しない。BASE_MAX_LOG_MINUTES で上限
+    ・resume_timer=True なら、止めていた勉強タイマーを（条件を満たせば）再開する
+    戻り値: {"found", "saved_minutes", "timer_resumed"}
+    """
+    result = {"found": False, "saved_minutes": 0, "timer_resumed": False}
+    sessions = load_card_sessions(guild_id)
+    sess = sessions.pop(student_id, None)
+    if not sess:
+        return result
+    result["found"] = True
+    save_card_sessions(guild_id, sessions)  # DataWriteError はそのまま呼び出し元へ（記録より先に消す）
+
+    now_ms = int(time.time() * 1000)
+    if end_ms is None:
+        end_ms = _card_implicit_end_ms(sess, now_ms) if implicit else now_ms
+    minutes = min(int(_card_session_elapsed_sec(sess, end_ms) // 60), BASE_MAX_LOG_MINUTES)
+    if minutes >= 1:
+        try:
+            if _record_card_study_log(guild_id, student_id, sess, minutes):
+                result["saved_minutes"] = minutes
+        except DataWriteError as e:
+            print(f"[WARN] カードプレイ時間の勉強ログ記録に失敗しました（student_id={student_id}）: {e}")
+    if resume_timer:
+        try:
+            result["timer_resumed"] = _resume_timer_paused_by_card(guild_id, student_id, sess.get("paused_timer_id"), now_ms)
+        except DataWriteError as e:
+            print(f"[WARN] カードプレイ後の勉強タイマー再開に失敗しました（student_id={student_id}）: {e}")
+    return result
+
+def _finalize_card_session(guild_id, student_id, **kw):
+    with _CARD_SESSION_LOCK:
+        return _finalize_card_session_unlocked(guild_id, student_id, **kw)
+
+def _card_session_for_request(guild_id, student_id):
+    """★ _CARD_SESSION_LOCK 保持中に呼ぶ。(sessions, 自分のセッション) を返す。session_id 不一致なら sess=None。"""
+    sessions = load_card_sessions(guild_id)
+    sess = sessions.get(student_id)
+    sid = (request.get_json(silent=True) or {}).get("session_id")
+    if not sess or not sid or sess.get("id") != sid:
+        return sessions, None
+    return sessions, sess
+
+@app.route("/card_play_start", methods=["POST"])
+def card_play_start():
+    """カードプレイの計測開始。前のセッションが残っていれば先に確定し、勉強タイマーが動いていれば一時停止する。"""
+    guild_id, student_id, err = _timer_auth_from_json()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    title = data.get("title")
+    subject = data.get("subject")
+    if not isinstance(title, str):
+        title = ""
+    title = title.strip()[:CARD_TITLE_MAX_LEN]
+    if subject is not None and not isinstance(subject, str):
+        return jsonify({"ok": False, "error": "invalid subject"})
+    subject = (subject or "").strip()[:CARD_SUBJECT_MAX_LEN] or None
+    err = reject_if_bug_chars({"タイトル": title, "科目": subject})
+    if err:
+        return err
+
+    with _CARD_SESSION_LOCK:
+        try:
+            _finalize_card_session_unlocked(guild_id, student_id, implicit=True)
+        except DataWriteError as e:
+            return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+
+        # 勉強タイマーが計測中なら、累計を確定して一時停止（pause_reason="card"）
+        now_ms = int(time.time() * 1000)
+        timers, entry = _sync_timer_entry(guild_id, student_id)
+        paused_timer_id = None
+        if entry and entry.get("state") == "running" and entry.get("run_start_epoch") is not None:
+            new_entry = dict(entry)
+            new_entry["accumulated_sec"] = int(round((entry.get("accumulated_sec", 0) or 0) + (now_ms - entry["run_start_epoch"]) / 1000.0))
+            new_entry["run_start_epoch"] = None
+            new_entry["state"] = "paused"
+            new_entry["pause_reason"] = "card"
+            new_entry["paused_at"] = now_ms
+            new_entry.pop("pause_hide_ts", None)
+            new_entry.pop("pause_seg_ms", None)
+            timers[student_id] = new_entry
+            try:
+                save_study_timers(guild_id, timers)
+            except DataWriteError as e:
+                return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+            paused_timer_id = entry.get("created_at")
+
+        session_id = secrets.token_hex(8)
+        sessions = load_card_sessions(guild_id)
+        sessions[student_id] = {
+            "id": session_id,
+            "title": title,
+            "subject": subject,
+            "accumulated_sec": 0,
+            "run_start_ms": now_ms,
+            "last_beat_ms": now_ms,
+            "paused_at_ms": None,
+            "paused_timer_id": paused_timer_id,
+            "created_at": now_ms,
+        }
+        try:
+            save_card_sessions(guild_id, sessions)
+        except DataWriteError as e:
+            # セッションを作れなかったので、止めた勉強タイマーを元に戻しておく（ベストエフォート）
+            try:
+                _resume_timer_paused_by_card(guild_id, student_id, paused_timer_id, int(time.time() * 1000))
+            except DataWriteError:
+                pass
+            return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+    return jsonify({"ok": True, "session_id": session_id})
+
+@app.route("/card_play_heartbeat", methods=["POST"])
+def card_play_heartbeat():
+    """プレイ中の心拍。途絶えていた間（猶予超過分）は数えずに区間を張り直す。"""
+    guild_id, student_id, err = _timer_auth_from_json()
+    if err:
+        return err
+    with _CARD_SESSION_LOCK:
+        sessions, sess = _card_session_for_request(guild_id, student_id)
+        if not sess:
+            return jsonify({"ok": False, "error": "no_session"})
+        now_ms = int(time.time() * 1000)
+        rs = sess.get("run_start_ms")
+        lb = sess.get("last_beat_ms")
+        if isinstance(rs, (int, float)) and isinstance(lb, (int, float)) and now_ms - lb > CARD_BEAT_STALE_MS:
+            # sweeper より先に心拍が戻った場合：途絶えていた分を除いて区間を閉じ、今から数え直す
+            sess["accumulated_sec"] = _card_session_elapsed_sec(sess, int(lb) + CARD_BEAT_STALE_MS)
+            sess["run_start_ms"] = now_ms
+        elif rs is None:
+            # 画面が見えている証拠なので、再開の通信が失われていても一時停止のままにしない
+            sess["run_start_ms"] = now_ms
+            sess.pop("paused_at_ms", None)
+        sess["last_beat_ms"] = now_ms
+        try:
+            save_card_sessions(guild_id, sessions)
+        except DataWriteError as e:
+            return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+    return jsonify({"ok": True})
+
+@app.route("/card_play_pause", methods=["POST"])
+def card_play_pause():
+    """画面が隠れたときの一時停止（冪等）。"""
+    guild_id, student_id, err = _timer_auth_from_json()
+    if err:
+        return err
+    with _CARD_SESSION_LOCK:
+        sessions, sess = _card_session_for_request(guild_id, student_id)
+        if not sess:
+            return jsonify({"ok": False, "error": "no_session"})
+        if sess.get("run_start_ms") is None:
+            return jsonify({"ok": True})  # 既に一時停止中
+        now_ms = int(time.time() * 1000)
+        sess["accumulated_sec"] = _card_session_elapsed_sec(sess, _card_implicit_end_ms(sess, now_ms))
+        sess["run_start_ms"] = None
+        sess["paused_at_ms"] = now_ms
+        try:
+            save_card_sessions(guild_id, sessions)
+        except DataWriteError as e:
+            return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+    return jsonify({"ok": True})
+
+@app.route("/card_play_resume", methods=["POST"])
+def card_play_resume():
+    """画面に戻ったときの再開（冪等）。"""
+    guild_id, student_id, err = _timer_auth_from_json()
+    if err:
+        return err
+    with _CARD_SESSION_LOCK:
+        sessions, sess = _card_session_for_request(guild_id, student_id)
+        if not sess:
+            return jsonify({"ok": False, "error": "no_session"})
+        now_ms = int(time.time() * 1000)
+        if sess.get("run_start_ms") is None:
+            sess["run_start_ms"] = now_ms
+            sess["paused_at_ms"] = None
+        sess["last_beat_ms"] = now_ms
+        try:
+            save_card_sessions(guild_id, sessions)
+        except DataWriteError as e:
+            return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+    return jsonify({"ok": True})
+
+@app.route("/card_play_end", methods=["POST"])
+def card_play_end():
+    """プレイ終了：その場で勉強ログへ確定する（冪等。既に確定済みなら saved_minutes=0）。"""
+    guild_id, student_id, err = _timer_auth_from_json()
+    if err:
+        return err
+    with _CARD_SESSION_LOCK:
+        _sessions, sess = _card_session_for_request(guild_id, student_id)
+        if not sess:
+            return jsonify({"ok": True, "saved_minutes": 0})  # 既に確定済み（sweeper/別端末）
+        try:
+            # ★ 終了要求自体は「今いる」証拠だが、心拍が途絶えていた間（端末スリープ等）は数えない
+            res = _finalize_card_session_unlocked(guild_id, student_id, implicit=True)
+        except DataWriteError as e:
+            return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+    return jsonify({"ok": True, "saved_minutes": res["saved_minutes"]})
+
+def _sweep_card_sessions_all_guilds():
+    """★ check_study_timers から run_in_executor 経由で呼ぶ（同期I/O・RLock待ちでBotのループを止めない）。
+    ・走行中で心拍が CARD_BEAT_STALE_MS 以上途絶えたもの → 最後の心拍を終了時刻として確定
+    ・一時停止のまま CARD_PAUSE_STALE_MS 以上再開されないもの → 確定"""
+    now_ms = int(time.time() * 1000)
+    for filename in list_all_configs():
+        try:
+            guild_id = int(filename.replace("config_", "").replace(".json", ""))
+        except ValueError:
+            continue
+        try:
+            with _CARD_SESSION_LOCK:
+                sessions = load_card_sessions(guild_id)
+                for sid, sess in list(sessions.items()):
+                    if not isinstance(sess, dict):
+                        continue
+                    lb = sess.get("last_beat_ms") or sess.get("created_at") or 0
+                    if sess.get("run_start_ms") is not None:
+                        if now_ms - lb >= CARD_BEAT_STALE_MS:
+                            _finalize_card_session_unlocked(guild_id, sid, end_ms=int(lb))
+                    else:
+                        pa = sess.get("paused_at_ms") or lb
+                        if now_ms - pa >= CARD_PAUSE_STALE_MS:
+                            _finalize_card_session_unlocked(guild_id, sid, implicit=False)  # 一時停止中は走行区間が無いので終了時刻は無関係
+        except Exception as e:
+            print(f"[WARN] カードプレイセッションの自動確定に失敗しました（guild_id={guild_id}）。次回のチェックで再試行します: {e}")
 
 # ================================
 #  ポイント データ
@@ -2678,6 +3033,11 @@ async def send_weekly_plans():
 #    2重で判定しても _finalize_study_timer は冪等なので問題ない）
 # ================================
 async def check_study_timers():
+    # ★ 追加（2026/11/29）：カードプレイの放置セッションの自動確定（同期I/O・ロック待ちがあるので別スレッドで）
+    try:
+        await asyncio.get_running_loop().run_in_executor(None, _sweep_card_sessions_all_guilds)
+    except Exception as e:
+        print(f"[WARN] カードプレイセッションの自動確定に失敗しました: {e}")
     now_ms = int(time.time() * 1000)
     for filename in list_all_configs():
         try:
@@ -2868,7 +3228,8 @@ def add_study_log():
     my_logs = [l for l in logs if l.get("student_id") == student_id]
     # ★ クイズ自動記録（source=="quiz"）はタイマーの経過時間チェックの対象外にする
     #   （タイマー中にクイズを遊ぶと、終了時の自動記録でタイマー保存が拒否されるのを防ぐ）
-    my_logs_for_timer = [l for l in my_logs if l.get("source") != "quiz"]
+    #   ★ 追加（2026/11/29）：CardMakerのプレイ時間（source=="card"）も同様に除外する
+    my_logs_for_timer = [l for l in my_logs if l.get("source") not in ("quiz", "card")]
 
     if method == "timer":
         last_time = _latest_log_time(my_logs_for_timer)
