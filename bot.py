@@ -7648,7 +7648,26 @@ QUIZ_ROOM_CODE_LEN = 5
 QUIZ_ROOM_IDLE_TTL_SEC = 3 * 60 * 60   # 3時間アクセスが無ければ破棄する（ホスト放置対策）
 QUIZ_ROOM_ENDED_TTL_SEC = 15 * 60      # 終了後もしばらくは結果画面を見られるよう残しておく
 QUIZ_TIME_LIMIT_SEC = 20        # 1問あたりの制限時間（固定）
-QUIZ_REVEAL_DURATION_SEC = 5    # 正解発表から次の問題に自動で進むまでの待ち時間
+QUIZ_REVEAL_DURATION_SEC = 20   # 正解発表から次の問題に自動で進むまでの最大待ち時間（「次へ」を押した人数に応じて短縮）
+QUIZ_EXTEND_SEC = 10            # 「延長申請」が過半数（51%以上）に達したときに足す秒数（1問につき1回）
+QUIZ_NEXT_TOTAL_REDUCE_SEC = 12 # 「次へ」1人につき (この値/参加人数) 秒、正解発表の残り時間を縮める
+
+def _quiz_active_players(room):
+    return [(pid, p) for pid, p in room["players"].items() if p.get("active_from_q", 0) <= room["current_q"]]
+
+def _quiz_time_limit(room):
+    """延長込みの、今の問題の制限時間（秒）。"""
+    return room["time_limit_sec"] + room.get("extra_time_sec", 0)
+
+def _quiz_reveal_duration(room):
+    """「次へ」を押した人数ぶん縮めた、今の正解発表の長さ（秒）。"""
+    base = room.get("reveal_duration_sec", QUIZ_REVEAL_DURATION_SEC)
+    active_ids = {pid for pid, _ in _quiz_active_players(room)}
+    n = len(active_ids)
+    if n <= 0:
+        return base
+    pressed = len(room.get("next_votes", set()) & active_ids)
+    return max(0.0, base - pressed * QUIZ_NEXT_TOTAL_REDUCE_SEC / n)
 QUIZ_COUNTDOWN_DURATION_SEC = 5 # ★ 追加：スタート直後の「5,4,3,2,1」カウントダウン（最初の問題の前だけ）
 QUIZ_INTRO_DURATION_SEC = 2     # ★ 追加：各問題の直前に「第N問」を大きく表示しておく時間
 QUIZ_RANKING_DURATION_SEC = 4   # ★ 追加：正解発表後、次の問題までの間に見せる途中経過（順位変動アニメーション）の表示時間
@@ -7734,13 +7753,15 @@ def _quiz_autoadvance_locked(room, now):
             room["state"] = "question"
             room["question_started_at"] = now
             room["intro_started_at"] = None
+            room["extra_time_sec"] = 0
+            room["extend_votes"] = set()
         elif room["state"] == "question":
             # ★ 途中参加でまだ「見学中」（active_from_q未到達）の人は、全員回答済み
             #   判定の分母・分子どちらからも除外する（回答できないため待たせ続けてしまう）。
             active_players = [p for p in room["players"].values() if p.get("active_from_q", 0) <= room["current_q"]]
             total = len(active_players)
             answered = sum(1 for p in active_players if p["cur_answer"] is not None)
-            time_up = (now - room["question_started_at"]) >= room["time_limit_sec"]
+            time_up = (now - room["question_started_at"]) >= _quiz_time_limit(room)
             all_answered = total > 0 and answered >= total
             if not (time_up or all_answered):
                 return
@@ -7765,9 +7786,14 @@ def _quiz_autoadvance_locked(room, now):
                 p["played_q"] = p.get("played_q", 0) + 1
             room["state"] = "reveal"
             room["reveal_started_at"] = now
+            room["next_votes"] = set()
         elif room["state"] == "reveal":
             # ★ 追加：詳細設定「正解発表の表示時間」。省略時は従来通りQUIZ_REVEAL_DURATION_SEC。
-            if now - room["reveal_started_at"] < room.get("reveal_duration_sec", QUIZ_REVEAL_DURATION_SEC):
+            # ★ 変更：全員（見学中を除く）が「次へ」を押したら即座に、そうでなければ
+            #   最大待ち時間から「次へ」の人数ぶんを引いた時間が経ったら進む。
+            _act = {pid for pid, _ in _quiz_active_players(room)}
+            _all_next = bool(_act) and _act <= room.get("next_votes", set())
+            if not _all_next and now - room["reveal_started_at"] < _quiz_reveal_duration(room):
                 return
             is_last_question = room["current_q"] + 1 >= len(room["questions"])
             room["reveal_started_at"] = None
@@ -8102,14 +8128,25 @@ def _quiz_room_snapshot_raw(room, student_id):
             "total_questions": len(room["questions"]),
             "question": question_payload,
             "question_started_at": room["question_started_at"],
-            "time_limit_sec": room["time_limit_sec"],
+            "time_limit_sec": _quiz_time_limit(room),
             "answered_count": sum(1 for p in active_players if p["cur_answer"] is not None),
             "total_players": len(active_players),
         })
+        if not revealed:
+            _act_ids = {pid for pid, _ in _quiz_active_players(room)}
+            snap["extend_count"] = len(room.get("extend_votes", set()) & _act_ids)
+            snap["extend_needed"] = (51 * len(_act_ids) + 99) // 100
+            snap["your_extend"] = student_id in room.get("extend_votes", set())
+            snap["extended"] = room.get("extra_time_sec", 0) > 0
+            snap["extend_sec"] = QUIZ_EXTEND_SEC
         if revealed:
             snap["first_correct_nickname"] = room.get("first_correct_nickname")
             snap["reveal_started_at"] = room.get("reveal_started_at")
-            snap["reveal_duration_sec"] = room.get("reveal_duration_sec", QUIZ_REVEAL_DURATION_SEC)
+            snap["reveal_duration_sec"] = _quiz_reveal_duration(room)
+            _act_ids = {pid for pid, _ in _quiz_active_players(room)}
+            snap["next_count"] = len(room.get("next_votes", set()) & _act_ids)
+            snap["next_total"] = len(_act_ids)
+            snap["your_next"] = student_id in room.get("next_votes", set())
             # ★ 追加：4択の「押された割合」（%）。誰が選んだかは含めず、選択肢ごとの割合だけを返す
             if (q.get("kind") or "choice") != "order":
                 _n_ch = len(q.get("choices") or [])
@@ -8175,8 +8212,15 @@ def _quiz_review_json(room, player):
             correct_text = choices[ci] if isinstance(ci, int) and 0 <= ci < len(choices) else ""
             ai = h.get("answer")
             your_text = choices[ai] if isinstance(ai, int) and 0 <= ai < len(choices) else None
+        _kind = (q.get("kind") or "choice")
         items.append({
             "index": idx,
+            "kind": _kind,
+            # ★ タップで「カード全体」を見せるための材料（選択肢・自分の答えの番号・画像の枚数。画像本体は /quiz_question_image で取る）
+            "choices": list(q.get("choices") or []) if _kind != "order" else [],
+            "correct_index": q.get("correct_index") if _kind != "order" else None,
+            "your_index": h.get("answer") if (_kind != "order" and isinstance(h.get("answer"), int) and not isinstance(h.get("answer"), bool)) else None,
+            "img_counts": {k: int(q.get(f"img_count_{k}") or 0) for k in QUIZ_IMAGE_KINDS},
             "question": q["question"],
             "correct": h.get("correct"),
             "your_text": your_text,
@@ -9322,6 +9366,9 @@ def quiz_create():
             "question_started_at": None,
             "reveal_started_at": None,
             "ranking_started_at": None,
+            "extra_time_sec": 0,
+            "extend_votes": set(),
+            "next_votes": set(),
             "first_correct_id": None,
             "first_correct_nickname": None,
             "created_at": now,
@@ -10329,9 +10376,15 @@ def quiz_question_image():
             return err
         if student_id != room["host_id"] and student_id not in room["players"]:
             return jsonify({"ok": False, "error": "room_not_found"})
-        allowed_states = ("question", "reveal") if kind == "q" else ("reveal",)
-        if room["state"] not in allowed_states or q_index != room["current_q"] \
-                or not (0 <= q_index < len(room["questions"])):
+        # ★ 終了後の振り返り画面では、自分が参加した問題の画像を全種類見られる
+        if room["state"] == "ended":
+            _pl = room["players"].get(student_id)
+            _ok_img = (0 <= q_index < len(room["questions"])) and _pl is not None and q_index in (_pl.get("history") or {})
+        else:
+            allowed_states = ("question", "reveal") if kind == "q" else ("reveal",)
+            _ok_img = room["state"] in allowed_states and q_index == room["current_q"] \
+                and 0 <= q_index < len(room["questions"])
+        if not _ok_img:
             return jsonify({"ok": False, "error": "image_not_available"})
         q = room["questions"][q_index]
         deck_filename = q.get("source_deck_filename")
@@ -10450,7 +10503,7 @@ def quiz_answer():
             answered_at = min(now, max(pressed / 1000.0, room["question_started_at"], now - 2.0))
         # 時間切れ後に押された回答（押した時刻が制限時間以降）は受け付けない。
         #   時間内に押した分は、通信で少し遅れて届いても受け付ける。
-        if (answered_at - room["question_started_at"]) >= room["time_limit_sec"]:
+        if (answered_at - room["question_started_at"]) >= _quiz_time_limit(room):
             return jsonify({"ok": False, "error": "not_answerable"})
         # 受け付けると決まってから回答状態を書き込む（拒否した回答が残らないように）
         player["cur_answer"] = answer_value
@@ -10506,6 +10559,52 @@ def _silently_mark_unsure(guild_id, student_id, deck_filename, card_id):
         update_student_study_data(guild_id, student_id, _mutate)
     except Exception as e:
         print(f"[WARN] みんなでクイズの不正解を「わからない」へ反映できませんでした（進行は継続）: {e}")
+
+def _quiz_vote(kind):
+    """延長申請(extend)・次へ(next)の共通処理。見学中でない参加者が1人1回だけ投票できる。"""
+    data, guild_id, student_id, nickname, err = _quiz_auth_from_json(allow_guest=True)
+    if err:
+        return err
+    code = (data.get("code") or "").strip().upper()
+    now = time.time()
+    with QUIZ_ROOMS_LOCK:
+        room, err = _quiz_get_room_or_error(code, guild_id)
+        if err:
+            return err
+        if _quiz_stale_device_locked(room, student_id, data.get("device")):
+            return jsonify({"ok": False, "error": "moved_to_other_device"})
+        want_state = "question" if kind == "extend" else "reveal"
+        if room["state"] != want_state:
+            return jsonify({"ok": False, "error": "not_available"})
+        q_index = data.get("q_index")
+        if isinstance(q_index, int) and not isinstance(q_index, bool) and q_index != room["current_q"]:
+            return jsonify({"ok": False, "error": "stale_question"})
+        player = room["players"].get(student_id)
+        if player is None or player.get("active_from_q", 0) > room["current_q"]:
+            return jsonify({"ok": False, "error": "not_in_room"})
+        if kind == "extend":
+            if room.get("extra_time_sec", 0) > 0:
+                return jsonify({"ok": False, "error": "already_extended"})
+            votes = room.setdefault("extend_votes", set())
+            votes.add(student_id)
+            active_ids = {pid for pid, _ in _quiz_active_players(room)}
+            # 51%以上（過半数）が申請したら、この問題の制限時間を延長する（1問につき1回）
+            if len(votes & active_ids) * 100 >= 51 * len(active_ids):
+                room["extra_time_sec"] = QUIZ_EXTEND_SEC
+        else:
+            room.setdefault("next_votes", set()).add(student_id)
+        room["last_activity"] = now
+        _quiz_autoadvance_locked(room, now)
+    notify_change(guild_id)
+    return jsonify({"ok": True})
+
+@app.route("/quiz_extend", methods=["POST"])
+def quiz_extend():
+    return _quiz_vote("extend")
+
+@app.route("/quiz_next", methods=["POST"])
+def quiz_next():
+    return _quiz_vote("next")
 
 @app.route("/quiz_end", methods=["POST"])
 def quiz_end():
