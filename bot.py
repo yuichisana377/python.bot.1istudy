@@ -7655,7 +7655,7 @@ QUIZ_ROOM_CODE_LEN = 5
 QUIZ_ROOM_IDLE_TTL_SEC = 3 * 60 * 60   # 3時間アクセスが無ければ破棄する（ホスト放置対策）
 QUIZ_ROOM_ENDED_TTL_SEC = 15 * 60      # 終了後もしばらくは結果画面を見られるよう残しておく
 QUIZ_TIME_LIMIT_SEC = 20        # 1問あたりの制限時間（固定）
-QUIZ_REVEAL_DURATION_SEC = 20   # 正解発表から次の問題に自動で進むまでの最大待ち時間（「次へ」を押した人数に応じて短縮）
+QUIZ_REVEAL_DURATION_SEC = 15   # 正解発表から次の問題に自動で進むまでの最大待ち時間（「次へ」を押した人数に応じて短縮）
 QUIZ_EXTEND_SEC = 10            # 「延長申請」が過半数（51%以上）に達したときに足す秒数（1問につき1回）
 QUIZ_NEXT_TOTAL_REDUCE_SEC = 12 # 「次へ」1人につき (この値/参加人数) 秒、正解発表の残り時間を縮める
 
