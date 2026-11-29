@@ -1278,8 +1278,13 @@ def studying_now():
         for _room in QUIZ_ROOMS.values():
             if _room.get("guild_id") != guild_id or _room.get("state") not in ("countdown", "intro", "question", "reveal", "ranking"):
                 continue
-            _rt = _room.get("title") or ""
+            _devs = _room.get("devices", {}) or {}
+            _now_s = time.time()
             for _pid in _room.get("players", {}):
+                # 放置されたルーム・タブを閉じた人は載せない（直近45秒以内に動きがある人だけ）
+                _seen = (_devs.get(_pid) or {}).get("seen", _room.get("last_activity", 0))
+                if not isinstance(_seen, (int, float)) or _now_s - _seen > 45:
+                    continue
                 if not _is_guest_id(_pid) and not any(c["student_id"] == _pid for c in card_studying):
                     card_studying.append({"student_id": _pid, "nickname": nickname_map.get(_pid, _pid), "kind": "quiz", "title": ""})
     card_ids = {c["student_id"] for c in card_studying}
@@ -1404,8 +1409,7 @@ def _demote_orphan_card_pause(guild_id, student_id):
     if t and t.get("state") == "paused" and t.get("pause_reason") == "card":
         t = dict(t)
         t["pause_reason"] = "manual"
-        t["card_demoted"] = True  # カード都合で止まっていた目印（次のカードプレイ開始時に再び引き受ける）
-        t["paused_at"] = int(time.time() * 1000)
+        t["card_demoted"] = int(time.time() * 1000)  # カード都合で止まっていた目印（降格した時刻。一定時間内の次のカードプレイ開始時だけ再び引き受ける）
         timers[student_id] = t
         save_study_timers(guild_id, timers)
 
@@ -1495,6 +1499,7 @@ def card_play_start():
         now_ms = int(time.time() * 1000)
         timers, entry = _sync_timer_entry(guild_id, student_id)
         paused_timer_id = None
+        adopted_demoted = False
         if entry and entry.get("state") == "running" and entry.get("run_start_epoch") is not None:
             new_entry = dict(entry)
             new_entry["accumulated_sec"] = int(round((entry.get("accumulated_sec", 0) or 0) + (now_ms - entry["run_start_epoch"]) / 1000.0))
@@ -1510,7 +1515,8 @@ def card_play_start():
             except DataWriteError as e:
                 return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
             paused_timer_id = entry.get("created_at")
-        elif entry and entry.get("state") == "paused" and entry.get("pause_reason") == "manual" and entry.get("card_demoted"):
+        elif entry and entry.get("state") == "paused" and entry.get("pause_reason") == "manual" and isinstance(entry.get("card_demoted"), (int, float)) and not isinstance(entry.get("card_demoted"), bool) and now_ms - entry["card_demoted"] <= 30 * 60 * 1000:
+            adopted_demoted = True
             # 画面を離れている間に定期処理で通常の一時停止に戻された勉強タイマーを、再びカードプレイ用に引き受ける
             new_entry = dict(entry)
             new_entry["pause_reason"] = "card"
@@ -1540,7 +1546,10 @@ def card_play_start():
         except DataWriteError as e:
             # セッションを作れなかったので、止めた勉強タイマーを元に戻しておく（ベストエフォート）
             try:
-                _resume_timer_paused_by_card(guild_id, student_id, paused_timer_id, int(time.time() * 1000))
+                if adopted_demoted:
+                    _demote_orphan_card_pause(guild_id, student_id)  # 元の「通常の一時停止」に戻す（動かさない）
+                else:
+                    _resume_timer_paused_by_card(guild_id, student_id, paused_timer_id, int(time.time() * 1000))
             except DataWriteError:
                 pass
             return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
