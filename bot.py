@@ -8959,9 +8959,9 @@ def report_choices():
     choices = data.get("choices")
     if not isinstance(choices, list) or not (2 <= len(choices) <= CHOICE_REPORT_MAX_CHOICES):
         return jsonify({"ok": False, "error": "invalid_choices"})
-    question = _clip_report(data.get("question"))
+    question = _clip_report(data.get("question")) or "（問題文なし・画像のみ）"
     answer = _clip_report(data.get("answer"))
-    if not question or not answer:
+    if not answer:
         return jsonify({"ok": False, "error": "invalid_card"})
     number = data.get("card_number")
     number = number if isinstance(number, int) and not isinstance(number, bool) and 0 < number < 100000 else "?"
