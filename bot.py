@@ -10560,6 +10560,16 @@ def _silently_mark_unsure(guild_id, student_id, deck_filename, card_id):
     except Exception as e:
         print(f"[WARN] みんなでクイズの不正解を「わからない」へ反映できませんでした（進行は継続）: {e}")
 
+def _quiz_check_extend_locked(room, now):
+    """51%以上が延長を申請していて、まだ時間内なら、この問題の制限時間を延長する（1問1回）。"""
+    if room["state"] != "question" or room.get("extra_time_sec", 0) > 0:
+        return
+    if room.get("question_started_at") is None or now - room["question_started_at"] >= _quiz_time_limit(room):
+        return
+    active_ids = {pid for pid, _ in _quiz_active_players(room)}
+    if active_ids and len(room.get("extend_votes", set()) & active_ids) * 100 >= 51 * len(active_ids):
+        room["extra_time_sec"] = QUIZ_EXTEND_SEC
+
 def _quiz_vote(kind):
     """延長申請(extend)・次へ(next)の共通処理。見学中でない参加者が1人1回だけ投票できる。"""
     data, guild_id, student_id, nickname, err = _quiz_auth_from_json(allow_guest=True)
@@ -10573,6 +10583,7 @@ def _quiz_vote(kind):
             return err
         if _quiz_stale_device_locked(room, student_id, data.get("device")):
             return jsonify({"ok": False, "error": "moved_to_other_device"})
+        _quiz_autoadvance_locked(room, now)  # ★ 時間切れ済みなのに延長が通る等を防ぐため、先に状態を最新化
         want_state = "question" if kind == "extend" else "reveal"
         if room["state"] != want_state:
             return jsonify({"ok": False, "error": "not_available"})
@@ -10585,12 +10596,8 @@ def _quiz_vote(kind):
         if kind == "extend":
             if room.get("extra_time_sec", 0) > 0:
                 return jsonify({"ok": False, "error": "already_extended"})
-            votes = room.setdefault("extend_votes", set())
-            votes.add(student_id)
-            active_ids = {pid for pid, _ in _quiz_active_players(room)}
-            # 51%以上（過半数）が申請したら、この問題の制限時間を延長する（1問につき1回）
-            if len(votes & active_ids) * 100 >= 51 * len(active_ids):
-                room["extra_time_sec"] = QUIZ_EXTEND_SEC
+            room.setdefault("extend_votes", set()).add(student_id)
+            _quiz_check_extend_locked(room, now)
         else:
             room.setdefault("next_votes", set()).add(student_id)
         room["last_activity"] = now
@@ -10649,7 +10656,13 @@ def quiz_leave():
         if _quiz_stale_device_locked(room, student_id, data.get("device")):
             return jsonify({"ok": False, "error": "moved_to_other_device"})
         room["players"].pop(student_id, None)
-        room["last_activity"] = time.time()
+        room.get("extend_votes", set()).discard(student_id)
+        room.get("next_votes", set()).discard(student_id)
+        now_l = time.time()
+        room["last_activity"] = now_l
+        # ★ 退出で人数が減り、延長の51%や「全員が次へ」が成立することがあるため再評価する
+        _quiz_check_extend_locked(room, now_l)
+        _quiz_autoadvance_locked(room, now_l)
     notify_change(guild_id)
     return jsonify({"ok": True})
 
