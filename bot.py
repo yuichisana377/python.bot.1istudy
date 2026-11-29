@@ -8078,6 +8078,15 @@ def _quiz_room_snapshot_raw(room, student_id):
         "host_nickname": room["host_nickname"],
         "score_mode": room.get("score_mode", "total"),
         "players": _quiz_room_players_json(room),
+        # ★ 追加：待機画面（途中参加の見学中を含む）に出すクイズの概要
+        "info": {
+            "deck_names": room.get("deck_names") or [],
+            "total_questions": len(room["questions"]),
+            "time_limit_sec": room["time_limit_sec"],
+            "reveal_duration_sec": room.get("reveal_duration_sec", QUIZ_REVEAL_DURATION_SEC),
+            "bonus_count": len(room.get("bonus_indices", set())),
+            "kanji_count": room.get("kanji_count", 0),
+        },
     }
     if room["state"] == "countdown":
         snap.update({
@@ -9235,6 +9244,7 @@ def quiz_create():
     title = str(data.get("title") or "").strip()[:40] or "みんなでクイズ"
 
     source = data.get("source")
+    deck_names = []
     if source == "deck":
         # ★ deck_filenames（複数選択・フォルダ選択に対応）を優先し、
         #   後方互換として旧形式の単一 deck_filename も引き続き受け付ける。
@@ -9250,6 +9260,13 @@ def quiz_create():
         err = reject_if_bug_chars({"タイトル": title})
         if err:
             return err
+        # ★ 追加：待機画面に出す対象デッキ名（読めたものだけ）
+        deck_names = []
+        for _fn in deck_filenames:
+            _d, _ = get_card_file_for_guild(_fn, guild_id)
+            _nm = str((_d or {}).get("name") or "").strip()
+            if _nm and _nm not in deck_names:
+                deck_names.append(_nm[:40])
     elif source == "manual":
         result, q_err = _validate_manual_questions(data.get("questions"))
         if q_err:
@@ -9336,6 +9353,8 @@ def quiz_create():
             "questions": questions,
             "source": source,  # ★ "manual"のクイズだけ、終了時にCardMakerへアーカイブする
             "bonus_indices": bonus_indices,  # ★ 追加：得点が2倍になる問題（0-indexed）の集合
+            "deck_names": deck_names,  # ★ 追加：待機画面に表示する対象デッキ名
+            "kanji_count": sum(1 for _q in questions if _q.get("choices") and isinstance(_q.get("correct_index"), int) and 0 <= _q["correct_index"] < len(_q["choices"]) and _is_kanji_writing(_q.get("question"), _q["choices"][_q["correct_index"]])),
             "archived": False,
             "host_id": student_id,
             "host_nickname": nickname,
