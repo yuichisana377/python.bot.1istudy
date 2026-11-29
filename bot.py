@@ -8935,6 +8935,63 @@ CARDMAKER_AI_TEMPERATURE = 0.35
 #   AIが「デッキの中から広く探す」余地を増やす目的。
 CARDMAKER_AI_SHORTLIST_SIZE = 40
 
+# ★ 追加：CardMakerの通常プレイ「4択にする」の選択肢（AI生成）を、利用者が管理者へ報告するAPI。
+#   デッキ・問題番号・問題・答え・選択肢を管理ログチャンネル（/setchannel の管理ログ用、
+#   mod_log_channel_id）へ投稿する。未設定・送信不可なら管理者DM（REPORT_PROBLEM_ADMIN_STUDENT_ID）へ。
+#   ログイン済みサーバー参加者のみ（require_login_json）。IP単位で15分に最大20件まで。
+CHOICE_REPORT_MAX_TEXT = 300
+CHOICE_REPORT_MAX_CHOICES = 8
+
+def _clip_report(v, n=CHOICE_REPORT_MAX_TEXT) -> str:
+    s = str(v or "").replace("```", "'''").strip()
+    return s[:n] + ("…" if len(s) > n else "")
+
+@app.route("/report_choices", methods=["POST"])
+def report_choices():
+    data = request.get_json(silent=True) or {}
+    guild_id, student_id, nickname, err = require_login_json(data)
+    if err:
+        return err
+    if rate_limited("report_choices", 20):
+        return rate_limit_response()
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not (2 <= len(choices) <= CHOICE_REPORT_MAX_CHOICES):
+        return jsonify({"ok": False, "error": "invalid_choices"})
+    question = _clip_report(data.get("question"))
+    answer = _clip_report(data.get("answer"))
+    if not question or not answer:
+        return jsonify({"ok": False, "error": "invalid_card"})
+    number = data.get("card_number")
+    number = number if isinstance(number, int) and not isinstance(number, bool) and 0 < number < 100000 else "?"
+    deck_name = _clip_report(data.get("deck_name"), 80) or "（不明）"
+    letters = "ABCDEFGH"
+    choice_lines = "\n".join(f"{letters[i]}. {_clip_report(c, 120)}" for i, c in enumerate(choices))
+    body = (
+        f"【4択の選択肢の報告】{_clip_report(nickname, 40) or '（不明）'} さんから\n"
+        f"デッキ: {deck_name}\n問題番号: {number}\n問題: {question}\n答え: {answer}\n選択肢:\n{choice_lines}"
+    )[:1900]
+    guild = bot.get_guild(guild_id)
+    sent = False
+    if guild:
+        config = load_config(guild_id)
+        ch_id = (config or {}).get("mod_log_channel_id")
+        ch = guild.get_channel(ch_id) if ch_id else None
+        if ch is not None:
+            try:
+                _quiz_discord_run(ch.send(body, allowed_mentions=discord.AllowedMentions.none()))
+                sent = True
+            except BaseException as e:
+                print(f"[WARN] 選択肢報告のチャンネル送信に失敗: {e}")
+    if not sent:
+        try:
+            send_discord_dm(guild_id, REPORT_PROBLEM_ADMIN_STUDENT_ID, "4択の選択肢の報告", body)
+            sent = True
+        except Exception as e:
+            print(f"[WARN] 選択肢報告のDM送信に失敗: {e}")
+    if not sent:
+        return jsonify({"ok": False, "error": "send_failed"})
+    return jsonify({"ok": True})
+
 @app.route("/cardmaker_ai_distractors", methods=["POST"])
 def cardmaker_ai_distractors():
     """
