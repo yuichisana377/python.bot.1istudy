@@ -5230,7 +5230,7 @@ def _auto_report_error(kind: str, guild_id, page: str, message: str, diag: str =
 
 
 
-_AUTO_SKIP_ERRORS = {"not_logged_in", "too_many_attempts", "guild_membership_required", "invalid guild_id", "missing guild_id"}
+_AUTO_SKIP_ERRORS = {"not_logged_in", "too_many_attempts", "guild_membership_required", "invalid guild_id", "missing guild_id", "no_session", "superseded"}  # no_session/superseded: CardMakerのプレイ計測で画面が隠れている間に確定する正常動作（クライアントが自動で始め直す/止まる）
 _AUTO_SKIP_PATH_PREFIXES = ("/quiz_", "/timer_", "/report_", "/discord", "/request_", "/respond_")
 _AUTO_SKIP_KEYS = {"session_token", "token", "password"}
 
