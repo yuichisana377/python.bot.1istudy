@@ -1378,7 +1378,27 @@ def _record_card_study_log(guild_id, student_id, sess, minutes):
         save_points(guild_id, pts)
     return True
 
-def _finalize_card_session_unlocked(guild_id, student_id, end_ms=None, implicit=True, resume_timer=True):
+_CARD_GONE = {}  # (guild_id, student_id) -> 最後に確定（置き換え・終了）されたセッションID。定期処理(sweeper)以外の確定を「置き換えられた」と区別するための記憶（メモリのみ）
+
+def _card_gone_response(guild_id, student_id):
+    """セッションが無いときの応答。明示的な置き換え/終了なら superseded（クライアントは再開しない）、それ以外は no_session。"""
+    sid = (request.get_json(silent=True) or {}).get("session_id")
+    if sid and _CARD_GONE.get((guild_id, student_id)) == sid:
+        return jsonify({"ok": False, "error": "superseded"})
+    return jsonify({"ok": False, "error": "no_session"})
+
+def _demote_orphan_card_pause(guild_id, student_id):
+    """再開できなかったのに pause_reason=="card" のまま残った勉強タイマーを、通常の一時停止(manual)に戻す（永久に「プレイ中」表示のまま残さない）。"""
+    timers = load_study_timers(guild_id)
+    t = timers.get(student_id)
+    if t and t.get("state") == "paused" and t.get("pause_reason") == "card":
+        t = dict(t)
+        t["pause_reason"] = "manual"
+        t["paused_at"] = int(time.time() * 1000)
+        timers[student_id] = t
+        save_study_timers(guild_id, timers)
+
+def _finalize_card_session_unlocked(guild_id, student_id, end_ms=None, implicit=True, resume_timer=True, mark_gone=True, demote=False):
     """
     ★ _CARD_SESSION_LOCK を保持した状態で呼ぶこと。その人のカードセッションを確定する（冪等）。
     ・先にセッションを pop して保存してから勉強ログを書く（同時に確定が走っても二重保存しない）
@@ -1393,6 +1413,8 @@ def _finalize_card_session_unlocked(guild_id, student_id, end_ms=None, implicit=
     if not sess:
         return result
     result["found"] = True
+    if mark_gone:
+        _CARD_GONE[(guild_id, student_id)] = sess.get("id")
     save_card_sessions(guild_id, sessions)  # DataWriteError はそのまま呼び出し元へ（記録より先に消す）
 
     now_ms = int(time.time() * 1000)
@@ -1408,6 +1430,14 @@ def _finalize_card_session_unlocked(guild_id, student_id, end_ms=None, implicit=
     if resume_timer:
         try:
             result["timer_resumed"] = _resume_timer_paused_by_card(guild_id, student_id, sess.get("paused_timer_id"), now_ms)
+            if not result["timer_resumed"]:
+                _demote_orphan_card_pause(guild_id, student_id)
+        except DataWriteError as e:
+            print(f"[WARN] カードプレイ後の勉強タイマー再開に失敗しました（student_id={student_id}）: {e}")
+    elif demote:
+        # 画面が隠れたまま確定した場合：離れている間に勉強タイマーを動かさず、通常の一時停止に戻すだけにする
+        try:
+            _demote_orphan_card_pause(guild_id, student_id)
         except DataWriteError as e:
             print(f"[WARN] カードプレイ後の勉強タイマー再開に失敗しました（student_id={student_id}）: {e}")
     return result
@@ -1503,7 +1533,7 @@ def card_play_heartbeat():
     with _CARD_SESSION_LOCK:
         sessions, sess = _card_session_for_request(guild_id, student_id)
         if not sess:
-            return jsonify({"ok": False, "error": "no_session"})
+            return _card_gone_response(guild_id, student_id)
         now_ms = int(time.time() * 1000)
         rs = sess.get("run_start_ms")
         lb = sess.get("last_beat_ms")
@@ -1553,7 +1583,7 @@ def card_play_resume():
     with _CARD_SESSION_LOCK:
         sessions, sess = _card_session_for_request(guild_id, student_id)
         if not sess:
-            return jsonify({"ok": False, "error": "no_session"})
+            return _card_gone_response(guild_id, student_id)
         now_ms = int(time.time() * 1000)
         if sess.get("run_start_ms") is None:
             sess["run_start_ms"] = now_ms
@@ -1601,11 +1631,11 @@ def _sweep_card_sessions_all_guilds():
                     lb = sess.get("last_beat_ms") or sess.get("created_at") or 0
                     if sess.get("run_start_ms") is not None:
                         if now_ms - lb >= CARD_BEAT_STALE_MS:
-                            _finalize_card_session_unlocked(guild_id, sid, end_ms=int(lb))
+                            _finalize_card_session_unlocked(guild_id, sid, end_ms=int(lb), mark_gone=False, resume_timer=False, demote=True)
                     else:
                         pa = sess.get("paused_at_ms") or lb
                         if now_ms - pa >= CARD_PAUSE_STALE_MS:
-                            _finalize_card_session_unlocked(guild_id, sid, implicit=False)  # 一時停止中は走行区間が無いので終了時刻は無関係
+                            _finalize_card_session_unlocked(guild_id, sid, implicit=False, mark_gone=False, resume_timer=False, demote=True)  # 一時停止中は走行区間が無いので終了時刻は無関係
         except Exception as e:
             print(f"[WARN] カードプレイセッションの自動確定に失敗しました（guild_id={guild_id}）。次回のチェックで再試行します: {e}")
 
