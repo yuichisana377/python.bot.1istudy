@@ -6551,11 +6551,9 @@ def save_cards():
     # ★ 追加：カードごとの「作成者」（question等を実際に増やした本人）を記録する。
     #   ─────────────────────────────────────────────
     #   「デッキの作成者」＝published_byは最初に公開した人のまま固定されるが、
-    #   共同編集デッキでは「実際に一番多く問題を作っている人」と一致しなく
-    #   なることがある。CSVダウンロード・削除依頼等の通知先は「問題を増やした
-    #   人」（＝カードを新しく追加した本人。既存カードの中身を編集しただけでは
-    #   変わらない）を基準にしたいという要望のため、カード単位で誰が追加した
-    #   かを記録しておく。クライアントの自己申告は信用せず（cardToServerPayload()
+    #   共同編集デッキでは実際に多くのカードを作った/直した人と一致しなくなる。
+    #   2026/11/29以降は、カード単位で「最後に追加・内容変更した人」を記録し、
+    #   過半数のカードを持つ人がデッキの所有者になる（下の _deck_top_contributor 参照）。クライアントの自己申告は信用せず（cardToServerPayload()
     #   はそもそもこのフィールドを送ってこない設計だが、直接APIを叩かれた場合に
     #   備えて）、必ずサーバー側で決定する：
     #   ・既存デッキに同じidのカードが既にあり、既に作成者が記録済み →
@@ -6594,8 +6592,8 @@ def save_cards():
     kanji_mode = kanji_mode and not choice_mode  # ★ 全カード選択式なら漢字デッキ（手書き）とは両立しない
 
     # ★ 変更（2026/11/29）：カードごとの作成者は「最後に追加・内容変更した人」とする。
-    #   デッキの所有者は _deck_top_contributor（持ちカードが最多の人）なので、
-    #   何回かに分けた編集でも累計で過半数を持った人に自然に移る。
+    #   デッキの所有者は _deck_top_contributor（持ちカードが過半数の人。いなければ
+    #   最初の公開者）なので、何回かに分けた編集でも累計で過半数に達した人に移る。
     #   変更なしの保存では作成者は変わらない。クイズ過去問（編集不可）は対象外。
     #   比較は旧カードにも同じ正規化をかけてから行う（形式差で誤検知しないため）。
     import copy as _copy
@@ -6775,9 +6773,8 @@ def save_cards():
 def _deck_top_contributor(data):
     """デッキの現在のcards配列から、「一番多く問題を作成した人」
     （created_by_idの出現数が最大の人）の (id, nickname) を返す。
-    ★ 2026/08/27、ユーザーの要望で「デッキの作成者」の定義を、最初に
-    公開した人（published_by）固定から、実際に一番多く問題を追加した人
-    （既存カードの中身を編集しただけでは変わらない）へ変更した。
+    ★ 2026/11/29の定義：カードごとの created_by_id は「最後に追加・内容変更した人」。
+    持ちカードが全体の過半数の人がいればその人、いなければ published_by（最初の公開者）。
     ・created_by_id が1件も記録されていない（この機能より前に作られた
       古いデッキ、または全カードが削除されて0枚になったデッキ）場合は、
       従来通りpublished_byにフォールバックする。
@@ -6798,7 +6795,15 @@ def _deck_top_contributor(data):
         pub = data.get("published_by") or {}
         return pub.get("id"), pub.get("nickname")
     pub_id = (data.get("published_by") or {}).get("id")
-    # 同数なら published_by を優先、それも無ければ id の小さい方（カードの並び順に依存させない）
+    # ★ 2026/11/29：所有者が移るのは「全カードの過半数を持つ人」がいるときだけ。
+    #   誰も過半数を持たない場合は、最初に公開した人（published_by）のまま。
+    #   published_by が記録されていない古いデッキだけ、最多の人にフォールバックする。
+    total = sum(counts.values())
+    top = max(counts, key=lambda k: counts[k])
+    if counts[top] * 2 > total:
+        return top, nick_by_id.get(top)
+    if pub_id:
+        return pub_id, (data.get("published_by") or {}).get("nickname") or nick_by_id.get(pub_id)
     best_id = max(counts, key=lambda k: (counts[k], k == pub_id, [-ord(ch) for ch in str(k)]))
     return best_id, nick_by_id.get(best_id)
 
