@@ -10346,13 +10346,17 @@ def quiz_list_rooms():
         return err
 
     now = time.time()
+    _quiz_notify_needed = False
     with QUIZ_ROOMS_LOCK:
         _quiz_gc_locked(now)
         rooms = []
         for room in QUIZ_ROOMS.values():
             if room["guild_id"] != guild_id or room["state"] == "ended":
                 continue
+            _before = room["state"]
             _quiz_autoadvance_locked(room, now)  # 一覧表示中もstateを最新化しておく
+            if room["state"] != _before:
+                _quiz_notify_needed = True  # スケジューラより先にここで進めた遷移も全員へ通知する
             if room["state"] == "ended":
                 continue
             rooms.append({
@@ -10367,6 +10371,8 @@ def quiz_list_rooms():
                 "created_at": room["created_at"],
             })
     # ★ 新しく作られたルームほど上に来るようにする（参加者が今開催中のものを探しやすいように）
+    if _quiz_notify_needed:
+        notify_change(guild_id)
     rooms.sort(key=lambda r: r["created_at"], reverse=True)
     for r in rooms:
         del r["created_at"]  # フロントには不要な内部情報なので落とす
@@ -10524,6 +10530,7 @@ def quiz_state():
             return err
 
     now = time.time()
+    _state_changed = False
     with QUIZ_ROOMS_LOCK:
         _quiz_gc_locked(now)
         room, err = _quiz_get_room_or_error(code, guild_id)
@@ -10540,8 +10547,12 @@ def quiz_state():
                 return jsonify({"ok": False, "error": "moved_to_other_device"})
             _quiz_device_claim_locked(room, student_id, dev, now)
         room["last_activity"] = now
+        _st_before = room["state"]
         _quiz_autoadvance_locked(room, now)
+        _state_changed = (room["state"] != _st_before)
         snap = _quiz_room_snapshot(room, student_id)
+    if _state_changed:
+        notify_change(guild_id)  # スケジューラより先にこのリクエストで進めた場合も、他の参加者へSSE通知する
     return jsonify({"ok": True, "is_host": is_host, "room": snap, "server_now": int(now * 1000)})
 
 # ★ 追加（みんなでクイズの画像表示）：問題・解答・解説の画像を1枚ずつ返す。
