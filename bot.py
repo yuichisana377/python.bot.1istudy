@@ -8945,8 +8945,8 @@ CHOICE_REPORT_MAX_CHOICES = 8
 def _clip_report(v, n=CHOICE_REPORT_MAX_TEXT) -> str:
     # 改行は空白に潰し（「デッキ:」等の行の偽装防止）、Markdown記号はエスケープする（マスクリンク等の防止）
     s = " ".join(str(v or "").split())
-    s = discord.utils.escape_markdown(s)
-    return s[:n] + ("…" if len(s) > n else "")
+    clipped = s[:n] + ("…" if len(s) > n else "")
+    return discord.utils.escape_markdown(clipped)  # 先に切ってからエスケープ（末尾に\だけ残るのを防ぐ）
 
 @app.route("/report_choices", methods=["POST"])
 def report_choices():
