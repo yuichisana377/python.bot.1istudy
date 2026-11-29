@@ -1592,7 +1592,7 @@ def card_play_pause():
     with _CARD_SESSION_LOCK:
         sessions, sess = _card_session_for_request(guild_id, student_id)
         if not sess:
-            return jsonify({"ok": False, "error": "no_session"})
+            return jsonify({"ok": True})  # 既に確定済み（sweeper/別端末/終了済み）。一時停止は冪等なので失敗扱いにしない（再開側で始め直しを判断する）
         if sess.get("run_start_ms") is None:
             return jsonify({"ok": True})  # 既に一時停止中
         now_ms = int(time.time() * 1000)
