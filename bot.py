@@ -11811,7 +11811,7 @@ def _study_data_filename(guild_id: int, student_id: str) -> str:
     return f"study_data_{guild_id}_{safe}_{suffix}.json"
 
 def _empty_student_study_data():
-    return {"unsure": {}, "progress": {}, "completed": {}, "seen": {}}
+    return {"unsure": {}, "progress": {}, "completed": {}, "seen": {}, "hidden": {}}
 
 def load_student_study_data(guild_id: int, student_id: str):
     data, sha = local_get(_study_data_filename(guild_id, student_id))
@@ -11824,6 +11824,8 @@ def load_student_study_data(guild_id: int, student_id: str):
         # ★ 追加：「わかる率」集計用に、実際に表示した（学習した）カードキーを
         #   デッキごとに記録しておく（"わからない"と違い、一度見たら外れない）。
         "seen":      data.get("seen", {}),
+        # 本人だけが非表示にしたカードキー（デッキごと。他の人には影響しない）
+        "hidden":    data.get("hidden", {}),
     }, sha
 
 def save_student_study_data(guild_id: int, student_id: str, data: dict, sha=None):
@@ -11875,7 +11877,7 @@ def _purge_deck_from_study_data_file(study_filename: str, deck_filename: str, ma
         if not data:
             return
         changed = False
-        for key in ("unsure", "seen"):
+        for key in ("unsure", "seen", "hidden"):
             bucket = data.get(key)
             if isinstance(bucket, dict) and deck_filename in bucket:
                 bucket.pop(deck_filename, None)
@@ -11944,6 +11946,31 @@ def save_unsure():
                 my_data["unsure"][deck_id] = unsure
             else:
                 my_data["unsure"].pop(deck_id, None)
+        update_student_study_data(guild_id, student_id, _mutate)
+        return jsonify({"ok": True})
+    except DataWriteError as e:
+        return jsonify({"ok": False, "error": f"local_write_failed: {e}"})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
+
+@app.route("/save_hidden", methods=["POST"])
+def save_hidden():
+    """指定したデッキで「自分だけ非表示にする」カードキーの配列を丸ごと置き換える。
+    本人専用の個人設定なので運用ログには出さない（他の生徒には見えない情報）。"""
+    guild_id, student_id, err = _timer_auth_from_json()
+    if err:
+        return err
+    data    = request.json or {}
+    deck_id = data.get("deck_id")
+    hidden  = data.get("hidden")
+    if not deck_id or not isinstance(hidden, list):
+        return jsonify({"ok": False, "error": "deck_id と hidden は必須です"})
+    try:
+        def _mutate(my_data):
+            if hidden:
+                my_data.setdefault("hidden", {})[deck_id] = hidden
+            else:
+                my_data.setdefault("hidden", {}).pop(deck_id, None)
         update_student_study_data(guild_id, student_id, _mutate)
         return jsonify({"ok": True})
     except DataWriteError as e:
