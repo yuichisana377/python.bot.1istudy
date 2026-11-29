@@ -8110,6 +8110,12 @@ def _quiz_room_snapshot_raw(room, student_id):
             snap["first_correct_nickname"] = room.get("first_correct_nickname")
             snap["reveal_started_at"] = room.get("reveal_started_at")
             snap["reveal_duration_sec"] = room.get("reveal_duration_sec", QUIZ_REVEAL_DURATION_SEC)
+            # ★ 追加：4択の「押された割合」（%）。誰が選んだかは含めず、選択肢ごとの割合だけを返す
+            if (q.get("kind") or "choice") != "order":
+                _n_ch = len(q.get("choices") or [])
+                _ans = [p["cur_answer"] for p in active_players if isinstance(p.get("cur_answer"), int) and not isinstance(p.get("cur_answer"), bool) and 0 <= p["cur_answer"] < _n_ch]
+                if _ans:
+                    snap["choice_percents"] = [round(100 * _ans.count(i) / len(_ans)) for i in range(_n_ch)]
             # ★ 発表中だけ、押した順（正誤にかかわらず）のミニ順位表に players を上書きする
             snap["players"] = _quiz_room_players_json_press_order(room)
         player = room["players"].get(student_id)
