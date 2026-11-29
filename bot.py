@@ -96,6 +96,9 @@ scheduler = AsyncIOScheduler(timezone=JST)
 #  Flask アプリ
 # ================================
 app = Flask("")
+# リクエスト本文の上限（巨大POSTでメモリを使い切られる対策）。正規の最大は画像込みデッキ約4MB・
+# お知らせ本文600万文字程度なので、余裕を持たせて32MB。超えると413を返す（GET/SSEには無関係）。
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
 CORS(app, resources={r"/*": {"origins": "*"}}, supports_credentials=False)
 
 # ★ 追加：ブラウザ（特にChrome）がこれらのGET APIレスポンスを
