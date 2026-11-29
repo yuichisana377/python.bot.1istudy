@@ -10790,7 +10790,17 @@ def _quiz_check_extend_locked(room, now):
         room["extra_time_sec"] = QUIZ_EXTEND_SEC
 
 def _quiz_vote(kind):
-    """延長申請(extend)・次へ(next)の共通処理。見学中でない参加者が1人1回だけ投票できる。"""
+    """延長申請(extend)・次へ(next)の共通処理。見学中でない参加者が1人1回だけ投票できる。
+    ★ 途中のreturn経路（not_available等）でも、このリクエスト内で状態を進めていたら
+      全員へSSE通知する（通知が漏れると、ポーリング間引き中は他参加者の画面が最大2秒遅れる）。"""
+    adv = []
+    try:
+        return _quiz_vote_impl(kind, adv)
+    finally:
+        if adv:
+            notify_change(adv[0])
+
+def _quiz_vote_impl(kind, adv):
     data, guild_id, student_id, nickname, err = _quiz_auth_from_json(allow_guest=True)
     if err:
         return err
@@ -10802,7 +10812,10 @@ def _quiz_vote(kind):
             return err
         if _quiz_stale_device_locked(room, student_id, data.get("device")):
             return jsonify({"ok": False, "error": "moved_to_other_device"})
+        _st_before = room["state"]
         _quiz_autoadvance_locked(room, now)  # ★ 時間切れ済みなのに延長が通る等を防ぐため、先に状態を最新化
+        if room["state"] != _st_before:
+            adv.append(guild_id)
         want_state = "question" if kind == "extend" else "reveal"
         if room["state"] != want_state:
             return jsonify({"ok": False, "error": "not_available"})
