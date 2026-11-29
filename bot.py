@@ -5291,6 +5291,12 @@ def _auto_report_failed_api(resp):
     return resp
 
 
+@app.errorhandler(413)
+def _handle_payload_too_large(e):
+    # MAX_CONTENT_LENGTH超過。HTMLではなくJSONで返し、フロントが res.json() で読めるようにする
+    return jsonify({"ok": False, "error": "payload_too_large"}), 413
+
+
 @app.errorhandler(Exception)
 def _handle_unexpected_error(e):
     from werkzeug.exceptions import HTTPException  # 上部の行番号をずらさないよう関数内でimport
