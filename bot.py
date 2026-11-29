@@ -8943,7 +8943,9 @@ CHOICE_REPORT_MAX_TEXT = 300
 CHOICE_REPORT_MAX_CHOICES = 8
 
 def _clip_report(v, n=CHOICE_REPORT_MAX_TEXT) -> str:
-    s = str(v or "").replace("```", "'''").strip()
+    # 改行は空白に潰し（「デッキ:」等の行の偽装防止）、Markdown記号はエスケープする（マスクリンク等の防止）
+    s = " ".join(str(v or "").split())
+    s = discord.utils.escape_markdown(s)
     return s[:n] + ("…" if len(s) > n else "")
 
 @app.route("/report_choices", methods=["POST"])
@@ -8980,7 +8982,7 @@ def report_choices():
             try:
                 _quiz_discord_run(ch.send(body, allowed_mentions=discord.AllowedMentions.none()))
                 sent = True
-            except BaseException as e:
+            except Exception as e:
                 print(f"[WARN] 選択肢報告のチャンネル送信に失敗: {e}")
     if not sent:
         try:
