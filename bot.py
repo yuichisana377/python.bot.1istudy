@@ -1273,6 +1273,15 @@ def studying_now():
         lb = sess.get("last_beat_ms")
         if isinstance(lb, (int, float)) and now_ms - lb <= CARD_BEAT_STALE_MS:
             card_studying.append({"student_id": sid, "nickname": nickname_map.get(sid, sid), "kind": "card", "title": sess.get("title") or ""})
+    # ★ みんなでクイズの進行中（開始後〜終了前）のルームに参加しているログイン済みメンバーも載せる
+    with QUIZ_ROOMS_LOCK:
+        for _room in QUIZ_ROOMS.values():
+            if _room.get("guild_id") != guild_id or _room.get("state") not in ("countdown", "intro", "question", "reveal", "ranking"):
+                continue
+            _rt = _room.get("title") or ""
+            for _pid in _room.get("players", {}):
+                if not _is_guest_id(_pid) and not any(c["student_id"] == _pid for c in card_studying):
+                    card_studying.append({"student_id": _pid, "nickname": nickname_map.get(_pid, _pid), "kind": "quiz", "title": ""})
     card_ids = {c["student_id"] for c in card_studying}
 
     studying = []
