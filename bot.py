@@ -7655,7 +7655,7 @@ QUIZ_ROOM_CODE_LEN = 5
 QUIZ_ROOM_IDLE_TTL_SEC = 3 * 60 * 60   # 3時間アクセスが無ければ破棄する（ホスト放置対策）
 QUIZ_ROOM_ENDED_TTL_SEC = 15 * 60      # 終了後もしばらくは結果画面を見られるよう残しておく
 QUIZ_TIME_LIMIT_SEC = 20        # 1問あたりの制限時間（固定）
-QUIZ_REVEAL_DURATION_SEC = 15   # 正解発表から次の問題に自動で進むまでの最大待ち時間（「次へ」を押した人数に応じて短縮）
+QUIZ_REVEAL_DURATION_SEC = 20   # 正解発表から次の問題に自動で進むまでの最大待ち時間（「次へ」を押した人数に応じて短縮）
 QUIZ_EXTEND_SEC = 10            # 「延長申請」が過半数（51%以上）に達したときに足す秒数（1問につき1回）
 QUIZ_NEXT_TOTAL_REDUCE_SEC = 12 # 「次へ」1人につき (この値/参加人数) 秒、正解発表の残り時間を縮める
 
@@ -8092,6 +8092,7 @@ def _quiz_room_snapshot_raw(room, student_id):
             "time_limit_sec": room["time_limit_sec"],
             "reveal_duration_sec": room.get("reveal_duration_sec", QUIZ_REVEAL_DURATION_SEC),
             "bonus_count": len(room.get("bonus_indices", set())),
+            "allow_late_join": bool(room.get("allow_late_join")),
             "kanji_count": room.get("kanji_count", 0),
         },
     }
@@ -9269,11 +9270,11 @@ def quiz_create():
             return err
         # ★ 追加：待機画面に出す対象デッキ名（読めたものだけ）
         deck_names = []
-        for _fn in deck_filenames:
+        for _fn in ([deck_filenames] if isinstance(deck_filenames, str) else deck_filenames):
             _d, _ = get_card_file_for_guild(_fn, guild_id)
-            _nm = str((_d or {}).get("name") or "").strip()
+            _nm = str((_d or {}).get("name") or "").strip()[:40]
             if _nm and _nm not in deck_names:
-                deck_names.append(_nm[:40])
+                deck_names.append(_nm)
     elif source == "manual":
         result, q_err = _validate_manual_questions(data.get("questions"))
         if q_err:
@@ -10763,6 +10764,8 @@ def _quiz_vote(kind):
         if player is None or player.get("active_from_q", 0) > room["current_q"]:
             return jsonify({"ok": False, "error": "not_in_room"})
         if kind == "extend":
+            if player.get("cur_answer") is not None:
+                return jsonify({"ok": False, "error": "already_answered"})  # 回答済みの人は延長を申請できない
             if room.get("extra_time_sec", 0) > 0:
                 return jsonify({"ok": False, "error": "already_extended"})
             room.setdefault("extend_votes", set()).add(student_id)
