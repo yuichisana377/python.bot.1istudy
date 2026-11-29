@@ -6593,32 +6593,33 @@ def save_cards():
     choice_mode = True if (cards and all(card_type(c) == "choice" for c in cards)) else None
     kanji_mode = kanji_mode and not choice_mode  # ★ 全カード選択式なら漢字デッキ（手書き）とは両立しない
 
-    # ★ 追加（2026/11/29）：1回の保存で「追加＋内容変更」したカードが全カードの過半数を
-    #   超えたら、そのカードの作成者を今回の保存者に付け替える（＝デッキの所有者が移る）。
-    #   変更カードが過半数＝保存者の持ち分が必ず最多になるので、_deck_top_contributor が
-    #   自然にその人を返す。過半数に届かない編集では従来通り作成者は変わらない。
-    #   クイズ過去問（編集不可）は対象外。
+    # ★ 変更（2026/11/29）：カードごとの作成者は「最後に追加・内容変更した人」とする。
+    #   デッキの所有者は _deck_top_contributor（持ちカードが最多の人）なので、
+    #   何回かに分けた編集でも累計で過半数を持った人に自然に移る。
+    #   変更なしの保存では作成者は変わらない。クイズ過去問（編集不可）は対象外。
+    #   比較は旧カードにも同じ正規化をかけてから行う（形式差で誤検知しないため）。
+    import copy as _copy
     _META_KEYS = ("created_by_id", "created_by_nickname")
     def _card_core(cd):
         return {k: v for k, v in cd.items() if k not in _META_KEYS}
-    _changed = []
-    for c in cards:
+    _is_archive = bool((existing_data or {}).get("quiz_archive"))
+    for i, c in enumerate(cards):
         if not isinstance(c, dict):
             continue
         old_c = existing_cards_by_id.get(c.get("id")) if c.get("id") else None
         if old_c and old_c.get("created_by_id"):
             c["created_by_id"] = old_c.get("created_by_id")
             c["created_by_nickname"] = old_c.get("created_by_nickname")
-            if _card_core(c) != _card_core(old_c):
-                _changed.append(c)
+            if not _is_archive:
+                _old_norm = _copy.deepcopy(old_c)
+                try:
+                    _normalize_card_for_save(_old_norm, i)
+                except Exception:
+                    pass
+                if _card_core(c) != _card_core(_old_norm):
+                    c["created_by_id"] = _student_id
+                    c["created_by_nickname"] = _nickname
         else:
-            c["created_by_id"] = _student_id
-            c["created_by_nickname"] = _nickname
-            if existing_cards_by_id:
-                _changed.append(c)
-    if (existing_cards_by_id and not (existing_data or {}).get("quiz_archive")
-            and cards and len(_changed) * 2 > len(cards)):
-        for c in _changed:
             c["created_by_id"] = _student_id
             c["created_by_nickname"] = _nickname
 
