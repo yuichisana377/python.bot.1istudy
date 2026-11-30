@@ -13700,9 +13700,11 @@ def _admin_mask(o):
         return f"〔長い文字列 {len(o)}文字〕"
     return o
 
-def _admin_render(raw):
+def _admin_render(raw, rel=""):
     """生バイト列 -> {"kind","data"/"text"}（マスク済み）。"""
     text = raw.decode("utf-8", "replace")
+    if not rel.endswith(".json"):  # notices等のプレーンテキスト
+        return {"kind": "text", "text": text[:200000]}
     try:
         return {"kind": "json", "data": _admin_mask(json.loads(text))}
     except Exception:
@@ -13749,7 +13751,7 @@ def admin_file():
         return jsonify({"ok": False, "error": "too_large"})
     with open(p, "rb") as f:
         raw = f.read()
-    return jsonify({"ok": True, **_admin_render(raw)})
+    return jsonify({"ok": True, **_admin_render(raw, rel)})
 
 @app.route("/admin_file_history", methods=["GET"])
 def admin_file_history():
@@ -13787,7 +13789,7 @@ def admin_file_rev():
         res = _admin_git(["show", f"{r}:data/{rel}"])
         if res.returncode != 0 or len(res.stdout) > _ADMIN_MAX_BYTES:
             return None
-        return _admin_render(res.stdout)
+        return _admin_render(res.stdout, rel)
     try:
         cur = at(rev)
         if mode == "view":
@@ -13797,7 +13799,7 @@ def admin_file_rev():
         else:
             p = _admin_abs(rel)
             with open(p, "rb") as f:
-                old, new = cur, _admin_render(f.read())
+                old, new = cur, _admin_render(f.read(), rel)
         a = _admin_pretty(old).splitlines() if old else []
         b = _admin_pretty(new).splitlines() if new else []
         lines = list(difflib.unified_diff(a, b, "前", "後", lineterm="", n=2))[:2000]
