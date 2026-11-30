@@ -8328,12 +8328,6 @@ def _quiz_review_json(room, player):
     right = sum(1 for it in items if it["correct"] is True)
     return {"items": items, "correct_count": right, "total": len(items)}
 
-def _strip_symbol(s: str) -> str:
-    """先頭の語群記号（カナ1字／丸数字＋空白）を無条件で外す。問題文との照合ができない
-    誤答プール側（他カードの答え・Claude製プール）用。正解側は _plain_answer で慎重に判定する。"""
-    return re.sub(r"^[ァ-ヶぁ-ん①-⑳][ 　]+(?=\S)", "", str(s or "").strip())
-
-
 def _plain_answer(card) -> str:
     """答えが「ク 微小な」のように、問題文の語群の記号（ア・イ…／A・B…）付きで書かれている場合、
     記号を除いた「微小な」を返す（それ以外は答えをそのまま返す）。
@@ -8451,7 +8445,7 @@ def _collect_deck_unique_answers(guild_id, deck_filenames):
                 continue
             if card_type(c) == "order":
                 continue  # ★ 並び替えカードの解答（「a → b → c」）は4択の誤答として不自然なため除外
-            a = _strip_symbol(c.get("answer"))  # ★ 語群の記号は外す（正解側を記号なしにしたのに合わせる）
+            a = str(c.get("answer") or "").strip()
             if a and a not in seen:
                 seen.add(a)
                 answers.append(a)
@@ -8907,7 +8901,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
                     and _cv.get("a") == str(c.get("answer") or "").strip()[:200]):
                 claude_pools[(deck_filename, c.get("id"))] = _cv["pool"]
             cards.append(c)
-    unique_answers = {_plain_answer(c) for c in cards}  # ★ 記号を外した後の種類数で数える
+    unique_answers = {c["answer"].strip() for c in cards}
     # ★ 4択（正解1つ＋不正解3つ）を作るには、答えの異なり（ユニークな値）が
     #   最低4つ必要。html側の注意書き（「答えの種類が4つ以上あるデッキが必要」）と対応。
     # ★ 変更：並び替えカードは誤答プールが要らないので、4択が作れないデッキでも
@@ -8947,8 +8941,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         cpool = claude_pools.get((card.get("_src_deck_filename"), card.get("_src_card_id")))
         if cpool:
             # ★ Claudeが作った紛らわしい誤答プールから3つ（CardMakerの4択と同じ質）。AI差し替えの対象外にする
-            distractors = _pick_from_pool(list(dict.fromkeys(  # ★ 記号付きの誤答は記号を外して正解と形式を揃える
-                x for x in (_strip_symbol(d) for d in cpool) if x and x != correct)))[:3]
+            distractors = _pick_from_pool([d for d in cpool if d != correct])[:3]
         else:
             distractors = []
         if len(distractors) < 3:
@@ -8962,7 +8955,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
             **({"fixed_choices": True} if cpool else {}),
             # ★ 追加：選択肢の報告（/quiz_report_choices）で管理者へ送るための、誤答の候補プール全体
             #   （クライアントには送らない。_quiz_question_payloadは項目を明示的に選んで返す）
-            "report_pool": [d for d in ((_strip_symbol(x) for x in cpool) if cpool else pool) if d != correct][:QUIZ_REPORT_POOL_MAX],
+            "report_pool": [d for d in (cpool if cpool else pool) if d != correct][:QUIZ_REPORT_POOL_MAX],
             "report_pool_kind": "Claude生成の誤答プール" if cpool else "デッキ内の解答プール（この中から選抜。AI強化後は選択肢がこの外の場合あり）",
             "question": card["question"].strip(),
             "choices": choices,
