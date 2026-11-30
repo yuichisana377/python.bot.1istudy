@@ -120,6 +120,7 @@ NO_CACHE_PATHS = {
     "/deck_understanding",
     "/list_notices",
     "/quiz_state",
+    "/pending_warnings",
     # ★ 追加（2026/08/24）：/list_schedule（予定一覧）が2026/08/20に
     #   ログイン必須化された際、このNO_CACHE_PATHSへの追加が漏れていた。
     #   Discordアプリ内ブラウザ等で「予定一覧が読み込みに失敗する」と
@@ -2520,6 +2521,41 @@ async def setchannel(interaction: discord.Interaction, type: app_commands.Choice
     await interaction.followup.send(
         f"{label} の通知チャンネルを **#{interaction.channel.name}** に設定しました！"
     )
+
+@bot.tree.command(name="out", description="（管理者のみ）学籍番号を指定して、本人のDMに警告・通告を送る")
+@app_commands.describe(student_id="通告する相手の学籍番号", content="通告する内容")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def out_command(interaction: discord.Interaction, student_id: str, content: str):
+    """★ 追加（2026/11/30）：管理者が、学籍番号と内容を指定して本人のDMへ通告する。
+    相手がDiscord未連携・サーバー未参加ならDMは送れない（その旨を管理者にだけ表示する）。
+    実行結果は実行者にしか見えない（ephemeral）。通告内容は運用ログ(system_log)には残さない。"""
+    await interaction.response.defer(ephemeral=True)
+    sid = student_id.strip()
+    text = content.strip()[:1500]
+    if not sid or not text:
+        await interaction.followup.send("学籍番号と内容を入力してください。", ephemeral=True)
+        return
+    try:
+        # send_discord_dm はbotのイベントループへ投げて待つ同期関数のため、ループを塞がないよう別スレッドで呼ぶ
+        await asyncio.to_thread(send_discord_dm, interaction.guild.id, sid, "運営からの通告", text)
+    except ValueError:
+        await interaction.followup.send(f"学籍番号 {sid} はDiscord未連携、またはサーバーのメンバーではないためDMを送れませんでした。", ephemeral=True)
+        return
+    except Exception as e:
+        await interaction.followup.send(f"DMの送信に失敗しました: {e}", ephemeral=True)
+        return
+    print(f"[OUT] admin={interaction.user.id} -> student={sid}", flush=True)
+    await interaction.followup.send(f"学籍番号 {sid} さんのDMに通告を送りました。", ephemeral=True)
+
+@out_command.error
+async def out_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    msg = "このコマンドはサーバーの管理者のみ使えます。" if isinstance(error, app_commands.MissingPermissions) else f"エラー: {error}"
+    if interaction.response.is_done():
+        await interaction.followup.send(msg, ephemeral=True)
+    else:
+        await interaction.response.send_message(msg, ephemeral=True)
 
 @setchannel.error
 async def setchannel_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
@@ -10504,6 +10540,55 @@ def _quiz_add_player_locked(room, student_id, nickname):
         "wrong_indices": [],
     }
 
+# ================================
+#  ★ 追加（2026/11/30）：個人宛の警告（本人に1回だけアプリ内で表示する）
+#    user_warnings_{guild_id}.json = { student_id: [ {id, text, created_at, acked_at}, ... ] }
+#    本人にしか見えない情報なので、公開の運用ログ（system_log）には一切出さない。
+#    警告の追加は管理者がサーバー上のファイルを直接書き換えて行う（Web側に追加用のAPIは無い）。
+# ================================
+def load_user_warnings(guild_id):
+    data, sha = local_get(f"user_warnings_{guild_id}.json")
+    return (data if isinstance(data, dict) else {}), sha
+
+@app.route("/pending_warnings", methods=["GET"])
+def pending_warnings():
+    guild_id, student_id, err = require_member_session_get()
+    if err:
+        return err
+    data, _ = load_user_warnings(guild_id)
+    items = [
+        {"id": w.get("id"), "text": w.get("text")}
+        for w in (data.get(str(student_id)) or []) if isinstance(w, dict) and not w.get("acked_at")
+    ]
+    return jsonify({"ok": True, "warnings": items})
+
+@app.route("/ack_warning", methods=["POST"])
+def ack_warning():
+    body = request.json or {}
+    try:
+        guild_id = int(body.get("guild_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "missing guild_id"})
+    student_id, err = require_member_session(session_token_from_request() or body.get("session_token"), guild_id)
+    if err:
+        return err
+    wid = str(body.get("id") or "")
+    for _ in range(4):
+        data, sha = load_user_warnings(guild_id)
+        changed = False
+        for w in (data.get(str(student_id)) or []):
+            if isinstance(w, dict) and str(w.get("id")) == wid and not w.get("acked_at"):
+                w["acked_at"] = int(time.time())
+                changed = True
+        if not changed:
+            break
+        try:
+            local_put_cas(f"user_warnings_{guild_id}.json", data, sha)
+            break
+        except DataWriteError:
+            continue
+    return jsonify({"ok": True})
+
 @app.route("/quiz_guest_join", methods=["POST"])
 def quiz_guest_join():
     """★ 追加：ログインしていない人が、ホストの発行した参加URLからニックネームだけで参加する。
@@ -10524,6 +10609,12 @@ def quiz_guest_join():
         return jsonify({"ok": False, "error": "invalid_nickname"})
     if reject_if_bug_chars({"ニックネーム": nick}):
         return jsonify({"ok": False, "error": "invalid_nickname"})
+    # ★ 追加（2026/11/30）：ログイン中のアカウントが、別ブラウザからゲストとして同じルームに
+    #   重複参加して席を増やすのを防ぐ。クライアントはログイン済みなら login_token を送る。
+    #   （IPでは弾かない：学校のWi-Fi等では全員が同じIPになり、教室でゲストが遊べなくなるため）
+    login_sid = None
+    if data.get("login_token"):
+        login_sid = resolve_session(data.get("login_token"), guild_id)
     # ★ 登録済みメンバーの名前はなりすまし防止のためゲストには使わせない
     reg_keys = {_quiz_nick_key(u.get("nickname")) for u in load_users(guild_id)}
 
@@ -10535,6 +10626,8 @@ def quiz_guest_join():
             return err
         if room["state"] == "ended" or (room["state"] != "lobby" and not room.get("allow_late_join")):
             return jsonify({"ok": False, "error": "quiz_already_started"})
+        if login_sid and (login_sid == room["host_id"] or login_sid in room["players"] or login_sid in (room.get("guest_accounts") or {}).values()):
+            return jsonify({"ok": False, "error": "account_already_in_room"})
         if sum(1 for pid in room["players"] if _is_guest_id(pid)) >= QUIZ_GUEST_MAX_PER_ROOM:
             return jsonify({"ok": False, "error": "room_full"})
         # ★ 表示名の重複は不可（正解発表の「一番乗り」判定等がニックネームで比較されるため、ホスト・参加者とも）
@@ -10544,9 +10637,15 @@ def quiz_guest_join():
             return jsonify({"ok": False, "error": "nickname_taken"})
         guest_id = "guest:" + secrets.token_hex(4)
         _quiz_add_player_locked(room, guest_id, nick)
+        if login_sid:
+            # ★ ログイン中のアカウントがゲストとして入った記録（クライアントには返さない内部用）。
+            #   後から同じアカウントがメンバーとして入ろうとしたときに重複を弾くのに使う。
+            room.setdefault("guest_accounts", {})[guest_id] = login_sid
         room["last_activity"] = now
         _quiz_autoadvance_locked(room, now)
         snap = _quiz_room_snapshot(room, guest_id)
+    # ★ 管理者がサーバーログで「誰が・どのIPから」を後から確認できるようにする（公開の運用ログには出さない）
+    print(f"[QUIZ-GUEST-JOIN] room={code} nick={nick!r} ip={_client_ip()} login_account={login_sid or '-'}", flush=True)
     notify_change(guild_id)
     return jsonify({
         "ok": True, "is_host": False, "room": snap, "server_now": int(now * 1000),
@@ -10595,6 +10694,9 @@ def quiz_join():
         if err:
             return err
         is_host = (student_id == room["host_id"])
+        # ★ 追加（2026/11/30）：同じアカウントが既にゲストとして入っているルームには、メンバーとして重複参加させない
+        if student_id in (room.get("guest_accounts") or {}).values():
+            return jsonify({"ok": False, "error": "account_already_in_room"})
         if (is_host or student_id in room["players"]) and not _quiz_device_claim_locked(room, student_id, data.get("device"), now, bool(data.get("takeover"))):
             return jsonify({"ok": False, "error": "already_on_other_device"})
         if not is_host and student_id not in room["players"]:
@@ -10991,6 +11093,7 @@ def quiz_leave():
         if _quiz_stale_device_locked(room, student_id, data.get("device")):
             return jsonify({"ok": False, "error": "moved_to_other_device"})
         room["players"].pop(student_id, None)
+        (room.get("guest_accounts") or {}).pop(student_id, None)
         room.get("extend_votes", set()).discard(student_id)
         room.get("next_votes", set()).discard(student_id)
         now_l = time.time()
