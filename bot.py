@@ -8328,6 +8328,23 @@ def _quiz_review_json(room, player):
     right = sum(1 for it in items if it["correct"] is True)
     return {"items": items, "correct_count": right, "total": len(items)}
 
+def _question_word_bank(question: str, answer: str) -> list:
+    """問題文に「ア 潜る / イ 湿気の多い / …」のような語群（記号＋語を「/」で区切ったもの）があり、
+    答え（例「ク 微小な」）がその中の1つなら、語群全体を「記号 語」のリストで返す（それ以外は空）。
+    ★ ユーザーが書いた答え・選択肢の記号は変えない方針。誤答も本物の試験と同じく
+      語群の他の項目（記号付きのまま）から作るため、正解だけ形式が違って見抜かれることもない。"""
+    q = str(question or "").replace("　", " ")
+    bank = []
+    for m in re.finditer(r"(?:^|[ /])([ァ-ヶ①-⑳])[ ]+([^/]+?)(?=\s*/|\s*$)", q, flags=re.M):
+        item = m.group(1) + " " + m.group(2).strip()
+        if item not in bank:
+            bank.append(item)
+    ans = re.sub(r"\s+", " ", str(answer or "").replace("　", " ")).strip()
+    if len(bank) >= 4 and ans in bank:
+        return bank
+    return []
+
+
 def _pick_distractors(correct: str, pool: list, k: int, ranked: bool = False) -> list:
     """
     正解(correct)に対する誤答をpoolからk個選ぶ。
@@ -8925,8 +8942,14 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         ))
         if len(_same) >= 4:
             pool = _same
-        cpool = claude_pools.get((card.get("_src_deck_filename"), card.get("_src_card_id")))
-        if cpool:
+        # ★ 語群つきの問題（「ア 潜る / イ … 」）は、語群の他の項目（記号付きのまま）を誤答にする。
+        #   Claudeの誤答プール・AI差し替えは使わない（語群外の言葉が混ざると本物の試験と変わるため）。
+        _bank = [b for b in _question_word_bank(card.get("question"), correct) if b != re.sub(r"\s+", " ", correct.replace("　", " ")).strip()]
+        cpool = None if _bank else claude_pools.get((card.get("_src_deck_filename"), card.get("_src_card_id")))
+        if _bank:
+            distractors = _pick_distractors(correct, _bank, 3)
+            pool = _bank
+        elif cpool:
             # ★ Claudeが作った紛らわしい誤答プールから3つ（CardMakerの4択と同じ質）。AI差し替えの対象外にする
             distractors = _pick_from_pool([d for d in cpool if d != correct])[:3]
         else:
@@ -8939,11 +8962,11 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         choices = distractors + [correct]
         random.shuffle(choices)
         questions.append({
-            **({"fixed_choices": True} if cpool else {}),
+            **({"fixed_choices": True} if (cpool or _bank) else {}),
             # ★ 追加：選択肢の報告（/quiz_report_choices）で管理者へ送るための、誤答の候補プール全体
             #   （クライアントには送らない。_quiz_question_payloadは項目を明示的に選んで返す）
             "report_pool": [d for d in (cpool if cpool else pool) if d != correct][:QUIZ_REPORT_POOL_MAX],
-            "report_pool_kind": "Claude生成の誤答プール" if cpool else "デッキ内の解答プール（この中から選抜。AI強化後は選択肢がこの外の場合あり）",
+            "report_pool_kind": "問題文の語群（記号付き）" if _bank else "Claude生成の誤答プール" if cpool else "デッキ内の解答プール（この中から選抜。AI強化後は選択肢がこの外の場合あり）",
             "question": card["question"].strip(),
             "choices": choices,
             "correct_index": choices.index(correct),
