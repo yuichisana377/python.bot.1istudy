@@ -7852,9 +7852,9 @@ def _quiz_autoadvance_locked(room, now):
             all_answered = total > 0 and answered >= total
             if not (time_up or all_answered):
                 return
-            # ★ 「一番早く正解」ボーナスは、サーバーに届いた順ではなく「押した時刻」が
-            #   最も早い正解者に、発表の瞬間にまとめて付ける（通信遅延で不利にならないよう）。
-            #   quiz_answer側では基本点（ボーナス問題の2倍込み）だけを付けている。
+            # ★ 「一番早く正解」した人を、サーバーに届いた順ではなく「押した時刻」で決める
+            #   （通信遅延で不利にならないよう）。加点は廃止（QUIZ_FIRST_CORRECT_BONUS=0、
+            #   速さは quiz_answer の時間減衰点に反映済み）。表示用の記録だけ残す。
             first_p = None
             for p in room["players"].values():
                 if p.get("cur_correct") and p.get("cur_answered_at") is not None:
@@ -10992,9 +10992,8 @@ def quiz_answer():
             _base_limit = max(1.0, float(room["time_limit_sec"]))
             _ratio = min(1.0, max(0.0, (answered_at - room["question_started_at"]) / _base_limit))
             points = int(round(QUIZ_ANSWER_BASE_POINTS - (QUIZ_ANSWER_BASE_POINTS - QUIZ_ANSWER_MIN_POINTS) * _ratio))
-            # （一番乗りボーナスは _quiz_autoadvance_locked の発表時に押した時刻順で付与する）
-            # ★ 追加：ホストの詳細設定「ボーナス問題」。対象の問題（room["bonus_indices"]、
-            #   quiz_create参照）なら、一番乗りボーナスも含めて得点をまるごと2倍にする。
+            # ★ ホストの詳細設定「ボーナス問題」。対象の問題（room["bonus_indices"]、
+            #   quiz_create参照）なら、時間減衰後の得点をまるごと2倍にする。
             if room["current_q"] in room.get("bonus_indices", set()):
                 points *= 2
             player["score"] += points
