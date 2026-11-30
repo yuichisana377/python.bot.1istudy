@@ -8354,6 +8354,11 @@ def _question_word_bank(question: str, answer: str) -> list:
     ans = re.sub(r"\s+", " ", str(answer or "").replace("　", " ")).strip()
     if len(bank) >= 4 and ans in bank:
         return bank
+    # ★ 答えが記号なし（「微小な」）で書かれている場合は、語群も記号を除いた語のリストにして返す
+    #   （正解と誤答の形式を揃える。ユーザーの書いた答えは変えない）
+    words = [re.sub(r"^[ァ-ヶ①-⑳] ", "", b) for b in bank]
+    if len(words) >= 4 and ans in words:
+        return words
     return []
 
 
