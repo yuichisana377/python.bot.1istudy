@@ -7760,7 +7760,8 @@ QUIZ_RANKING_DURATION_SEC = 4   # ★ 追加：正解発表後、次の問題ま
 QUIZ_RANKING_INTERVAL = 5       # ★ 追加：途中経過を挟む間隔（問）。5問に1度だけ挟み、それ以外の問題後は挟まず直接次の問題へ進む
 QUIZ_MAX_QUESTIONS = 30
 QUIZ_MAX_SOURCE_DECKS = 30  # ★ 追加：「デッキから自動作成」で一度に選べるデッキ数の上限（フォルダ選択で一気に増えうるため）
-QUIZ_ANSWER_BASE_POINTS = 10
+QUIZ_ANSWER_BASE_POINTS = 100  # ★ 変更：1問の最大点（出題直後に正解した場合）。時間とともに QUIZ_ANSWER_MIN_POINTS まで減る（Kahoot方式）
+QUIZ_ANSWER_MIN_POINTS = 50    # 制限時間ぎりぎりで正解した場合の点（最大点の半分）
 
 # ★ 追加：ローカルAI（Ollama）による「デッキから自動作成」誤答の強化（任意機能）。
 #   OLLAMA_HOST未設定の環境（開発機など）では常にスキップされ、従来の類似度アルゴリズム
@@ -7772,7 +7773,7 @@ OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL") or "qwen2.5-coder:7b"
 OLLAMA_DISTRACTOR_MODEL = os.environ.get("OLLAMA_DISTRACTOR_MODEL") or "qwen2.5:7b"
 QUIZ_AI_TIMEOUT_SEC = 90        # Ollamaへの問い合わせ1回あたりのタイムアウト（バックグラウンド実行なので余裕を持たせる）
 QUIZ_AI_SHORTLIST_SIZE = 12    # AIに渡す誤答候補の数（プロンプトを軽くするため、類似度上位のみに絞る）
-QUIZ_FIRST_CORRECT_BONUS = 2
+QUIZ_FIRST_CORRECT_BONUS = 0  # ★ 変更：速さが得点に直接反映されるようになったため、一番乗りボーナスは廃止（0）
 
 # ★ フロント（Login.js の AVATAR_COLORS / paletteFor）と全く同じ規則で、
 #   生徒IDから常に同じ色を選ぶ（クイズの参加者一覧・順位表の表示用）。
@@ -7863,8 +7864,9 @@ def _quiz_autoadvance_locked(room, now):
                 bonus = QUIZ_FIRST_CORRECT_BONUS
                 if room["current_q"] in room.get("bonus_indices", set()):
                     bonus *= 2
-                first_p["score"] += bonus
-                first_p["cur_points"] = (first_p.get("cur_points") or 0) + bonus
+                if bonus:
+                    first_p["score"] += bonus
+                    first_p["cur_points"] = (first_p.get("cur_points") or 0) + bonus
                 room["first_correct_id"] = first_p.get("id") or next((k for k, v in room["players"].items() if v is first_p), None)
                 room["first_correct_nickname"] = first_p["nickname"]
             # 平均点モード用：この問題にアクティブだった人の「出題された問題数」を数える
@@ -10984,7 +10986,12 @@ def quiz_answer():
             #   裏で「わからない」として記録するために、問題インデックスだけ控えておく。
             player.setdefault("wrong_indices", []).append(room["current_q"])
         if correct:
-            points = QUIZ_ANSWER_BASE_POINTS
+            # ★ 変更：Kahoot方式。出題直後の正解＝最大点、制限時間ぎりぎり＝最大点の半分まで
+            #   直線的に減る。延長は考慮せず元の制限時間（room["time_limit_sec"]）を基準にし、
+            #   延長で追加された時間に正解した場合は最低点とする。
+            _base_limit = max(1.0, float(room["time_limit_sec"]))
+            _ratio = min(1.0, max(0.0, (answered_at - room["question_started_at"]) / _base_limit))
+            points = int(round(QUIZ_ANSWER_BASE_POINTS - (QUIZ_ANSWER_BASE_POINTS - QUIZ_ANSWER_MIN_POINTS) * _ratio))
             # （一番乗りボーナスは _quiz_autoadvance_locked の発表時に押した時刻順で付与する）
             # ★ 追加：ホストの詳細設定「ボーナス問題」。対象の問題（room["bonus_indices"]、
             #   quiz_create参照）なら、一番乗りボーナスも含めて得点をまるごと2倍にする。
