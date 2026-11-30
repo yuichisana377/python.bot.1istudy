@@ -8356,7 +8356,7 @@ def _question_word_bank(question: str, answer: str) -> list:
         return bank
     # ★ 答えが記号なし（「微小な」）で書かれている場合は、語群も記号を除いた語のリストにして返す
     #   （正解と誤答の形式を揃える。ユーザーの書いた答えは変えない）
-    words = [re.sub(r"^[ァ-ヶ①-⑳] ", "", b) for b in bank]
+    words = list(dict.fromkeys(re.sub(r"^[ァ-ヶ①-⑳] ", "", b) for b in bank))
     if len(words) >= 4 and ans in words:
         return words
     return []
@@ -8963,7 +8963,11 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         #   Claudeの誤答プール・AI差し替えは使わない（語群外の言葉が混ざると本物の試験と変わるため）。
         _bank = [b for b in _question_word_bank(card.get("question"), correct) if b != re.sub(r"\s+", " ", correct.replace("　", " ")).strip()]
         cpool = None if _bank else claude_pools.get((card.get("_src_deck_filename"), card.get("_src_card_id")))
+        if len(_bank) < 3:
+            _bank = []
         if _bank:
+            # 正解の表示も語群と同じ空白の形に揃える（全角スペース・改行で見抜かれないように）
+            correct = re.sub(r"\s+", " ", correct.replace("　", " ")).strip()
             distractors = _pick_distractors(correct, _bank, 3)
             pool = _bank
         elif cpool:
