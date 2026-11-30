@@ -11733,6 +11733,7 @@ def _folders_text(folders):
         fields = [
             ("フォルダ名", f.get('name')),
             ("説明", _clip_text(f.get('description')) or "(未設定)"),
+            ("色", f.get('color') or "(標準)"),
             ("親フォルダ", by_id.get(parent_id, parent_id) if parent_id else "(なし・最上位)"),
         ]
         lines.extend(_json_block(fields))
@@ -11891,6 +11892,10 @@ def save_folder():
     parent_id = data.get("parent_id")
     # ★ 追加：フォルダの説明欄（任意）。空文字は「未設定」としてNoneに揃える。
     description = ((data.get("description") if isinstance(data.get("description"), str) else "").strip()[:DESCRIPTION_MAX_LEN]) or None
+    # ★ 追加：フォルダの色（任意）。"#rrggbb" 形式だけ受け付け、それ以外・空は「標準色」(None)。
+    #   クライアント値をそのままstyle属性に埋め込むため、形式をここで厳密に絞る。
+    raw_color = data.get("color")
+    color = raw_color.strip().lower() if isinstance(raw_color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", raw_color.strip()) else None
 
     if not name:
         return jsonify({"ok": False, "error": "name は必須です"})
@@ -11932,12 +11937,17 @@ def save_folder():
                     })
                 target["parent_id"] = parent_id
             target["name"] = name
-            target["description"] = description
+            # ★ 移動（親フォルダ変更）だけを送るリクエストは description / color を含まないので、
+            #   キーが送られてきたときだけ上書きする（無いのに None で消さない）
+            if "description" in data:
+                target["description"] = description
+            if "color" in data:
+                target["color"] = color
         else:
             if _folder_level(folders, parent_id) >= MAX_FOLDER_DEPTH:
                 return jsonify({"ok": False, "error": f"フォルダは{MAX_FOLDER_DEPTH}階層までしか作成できません"})
             folder_id = generate_folder_id()
-            folders.append({"id": folder_id, "name": name, "parent_id": parent_id, "description": description})
+            folders.append({"id": folder_id, "name": name, "parent_id": parent_id, "description": description, "color": color})
 
         save_card_folders(guild_id, folders, sha)
         change = file_diff(folders_file(guild_id), old_folders_text, _folders_text(folders))
