@@ -7761,6 +7761,8 @@ QUIZ_RANKING_INTERVAL = 5       # ★ 追加：途中経過を挟む間隔（問
 QUIZ_MAX_QUESTIONS = 30
 QUIZ_MAX_SOURCE_DECKS = 30  # ★ 追加：「デッキから自動作成」で一度に選べるデッキ数の上限（フォルダ選択で一気に増えうるため）
 QUIZ_ANSWER_BASE_POINTS = 100  # ★ 変更：1問の最大点（出題直後に正解した場合）。時間とともに QUIZ_ANSWER_MIN_POINTS まで減る（Kahoot方式）
+QUIZ_DELIVERY_COMP_MAX_SEC = 1.5   # ★ 追加：「画面に問題が出てから押すまで」の申告(shown_elapsed_ms)で、押した時刻基準より短く数えてよい最大秒数（配信遅延の補償の上限）
+QUIZ_SCORE_TIME_FLOOR_SEC = 2.5    # ★ 追加：サーバーに届いた時点の経過時間より、得点用の経過時間を短くしてよい最大秒数（申告の不正・誤差の上限）
 QUIZ_ANSWER_MIN_POINTS = 50    # 制限時間ぎりぎりで正解した場合の点（最大点の半分）
 
 # ★ 追加：ローカルAI（Ollama）による「デッキから自動作成」誤答の強化（任意機能）。
@@ -10990,7 +10992,18 @@ def quiz_answer():
             #   直線的に減る。延長は考慮せず元の制限時間（room["time_limit_sec"]）を基準にし、
             #   延長で追加された時間に正解した場合は最低点とする。
             _base_limit = max(1.0, float(room["time_limit_sec"]))
-            _ratio = min(1.0, max(0.0, (answered_at - room["question_started_at"]) / _base_limit))
+            # ★ 追加：得点に使う経過時間は「画面に問題が表示されてから押すまで」（端末の申告）を
+            #   優先する。通信が遅く問題の到着が遅れた端末が、その分だけ不利にならないよう。
+            #   不正・誤差の上限：①押した時刻基準より短くできるのは QUIZ_DELIVERY_COMP_MAX_SEC まで、
+            #   ②サーバーに届いた時点の経過時間より QUIZ_SCORE_TIME_FLOOR_SEC 以上は短くしない。
+            _press_el = answered_at - room["question_started_at"]
+            _score_el = _press_el
+            _shown = data.get("shown_elapsed_ms")
+            if isinstance(_shown, (int, float)) and not isinstance(_shown, bool) and _shown == _shown and 0 <= _shown <= 300000:
+                _score_el = min(_press_el, _shown / 1000.0)
+                _score_el = max(_score_el, _press_el - QUIZ_DELIVERY_COMP_MAX_SEC,
+                                (now - room["question_started_at"]) - QUIZ_SCORE_TIME_FLOOR_SEC, 0.0)
+            _ratio = min(1.0, max(0.0, _score_el / _base_limit))
             points = int(round(QUIZ_ANSWER_BASE_POINTS - (QUIZ_ANSWER_BASE_POINTS - QUIZ_ANSWER_MIN_POINTS) * _ratio))
             # ★ ホストの詳細設定「ボーナス問題」。対象の問題（room["bonus_indices"]、
             #   quiz_create参照）なら、時間減衰後の得点をまるごと2倍にする。
