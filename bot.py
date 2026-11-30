@@ -8904,6 +8904,10 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         random.shuffle(choices)
         questions.append({
             **({"fixed_choices": True} if cpool else {}),
+            # ★ 追加：選択肢の報告（/quiz_report_choices）で管理者へ送るための、誤答の候補プール全体
+            #   （クライアントには送らない。_quiz_question_payloadは項目を明示的に選んで返す）
+            "report_pool": [d for d in (cpool if cpool else pool) if d != correct][:QUIZ_REPORT_POOL_MAX],
+            "report_pool_kind": "Claude生成の誤答プール" if cpool else "デッキ内の解答プール（綴り類似度で選抜）",
             "question": card["question"].strip(),
             "choices": choices,
             "correct_index": choices.index(correct),
@@ -9493,6 +9497,50 @@ def _clip_report(v, n=CHOICE_REPORT_MAX_TEXT) -> str:
     clipped = s[:n] + ("…" if len(s) > n else "")
     return discord.utils.escape_markdown(clipped)  # 先に切ってからエスケープ（末尾に\だけ残るのを防ぐ）
 
+QUIZ_REPORT_POOL_MAX = 200  # ★ 報告に載せる誤答プールの上限（巨大デッキでの暴走防止）
+
+def _send_choice_report(guild_id, dm_title, head, pool_title, pool_items):
+    """★ 4択の選択肢の報告を管理ログチャンネル（無ければ管理者DM）へ送る。
+    head（問題・答え・選択肢）に続けて、誤答プール全体を番号付きで載せる。
+    Discordの2000文字制限に収まるよう、行の区切りで複数メッセージに分けて送る。
+    戻り値：全メッセージを送れたらTrue。"""
+    lines = head.split("\n")
+    if pool_items:
+        lines.append(f"{pool_title}（{len(pool_items)}件）:")
+        lines += [f"{i + 1}. {_clip_report(p, 120)}" for i, p in enumerate(pool_items)]
+    else:
+        lines.append(f"{pool_title}: （なし）")
+    chunks, cur = [], ""
+    for ln in lines:
+        ln = ln[:1000]
+        if cur and len(cur) + 1 + len(ln) > 1900:
+            chunks.append(cur)
+            cur = ln
+        else:
+            cur = (cur + "\n" + ln) if cur else ln
+    if cur:
+        chunks.append(cur)
+    chunks = chunks[:8]
+    guild = bot.get_guild(guild_id)
+    if guild:
+        config = load_config(guild_id)
+        ch_id = (config or {}).get("mod_log_channel_id")
+        ch = guild.get_channel(ch_id) if ch_id else None
+        if ch is not None:
+            try:
+                for body in chunks:
+                    _quiz_discord_run(ch.send(body, allowed_mentions=discord.AllowedMentions.none()))
+                return True
+            except Exception as e:
+                print(f"[WARN] 選択肢報告のチャンネル送信に失敗: {e}")
+    try:
+        for body in chunks:
+            send_discord_dm(guild_id, REPORT_PROBLEM_ADMIN_STUDENT_ID, dm_title, body)
+        return True
+    except Exception as e:
+        print(f"[WARN] 選択肢報告のDM送信に失敗: {e}")
+    return False
+
 @app.route("/report_choices", methods=["POST"])
 def report_choices():
     data = request.get_json(silent=True) or {}
@@ -9513,29 +9561,70 @@ def report_choices():
     deck_name = _clip_report(data.get("deck_name"), 80) or "（不明）"
     letters = "ABCDEFGH"
     choice_lines = "\n".join(f"{letters[i]}. {_clip_report(c, 120)}" for i, c in enumerate(choices))
-    body = (
+    # ★ 誤答プール全体：サーバーに保存済みのClaude製プールがあればそれを、無ければクライアントが
+    #   この4択を作るのに使った候補（shortlist）を載せる
+    pool_title, pool_items = "誤答プール", []
+    deck_filename, card_id = data.get("deck_filename"), data.get("card_id")
+    if _is_safe_deck_filename(deck_filename) and isinstance(card_id, str) and card_id:
+        cache, _ = local_get(cardmaker_choice_cache_filename(deck_filename))
+        cv = ((cache or {}).get("cards") or {}).get(card_id) if isinstance(cache, dict) else None
+        if isinstance(cv, dict) and isinstance(cv.get("pool"), list) and cv["pool"]:
+            pool_title, pool_items = "誤答プール（Claude生成）", [str(p) for p in cv["pool"]]
+    if not pool_items and isinstance(data.get("pool"), list):
+        pool_title = "誤答プール（綴り類似度で選抜した候補）"
+        pool_items = [str(p) for p in data["pool"] if str(p or "").strip()][:QUIZ_REPORT_POOL_MAX]
+    head = (
         f"【4択の選択肢の報告】{_clip_report(nickname, 40) or '（不明）'} さんから\n"
-        f"デッキ: {deck_name}\n問題番号: {number}\n問題: {question}\n答え: {answer}\n選択肢:\n{choice_lines}"
-    )[:1900]
-    guild = bot.get_guild(guild_id)
-    sent = False
-    if guild:
-        config = load_config(guild_id)
-        ch_id = (config or {}).get("mod_log_channel_id")
-        ch = guild.get_channel(ch_id) if ch_id else None
-        if ch is not None:
-            try:
-                _quiz_discord_run(ch.send(body, allowed_mentions=discord.AllowedMentions.none()))
-                sent = True
-            except Exception as e:
-                print(f"[WARN] 選択肢報告のチャンネル送信に失敗: {e}")
-    if not sent:
+        f"デッキ: {deck_name}\n問題番号: {number}\n問題: {question}\n答え: {answer}\n表示された選択肢:\n{choice_lines}"
+    )
+    if not _send_choice_report(guild_id, "4択の選択肢の報告", head, pool_title, pool_items):
+        return jsonify({"ok": False, "error": "send_failed"})
+    return jsonify({"ok": True})
+
+@app.route("/quiz_report_choices", methods=["POST"])
+def quiz_report_choices():
+    """★ 追加：みんなでクイズの正解発表中に、いま出ている4択を管理者へ報告する。
+    送る内容はクライアントの申告ではなく、サーバー側が持つその問題の選択肢・誤答プール全体。"""
+    data, guild_id, student_id, nickname, err = _quiz_auth_from_json(allow_guest=True)
+    if err:
+        return err
+    if rate_limited("quiz_report_choices", 20):
+        return rate_limit_response()
+    code = (data.get("code") or "").strip().upper()
+    with QUIZ_ROOMS_LOCK:
+        room, err = _quiz_get_room_or_error(code, guild_id)
+        if err:
+            return err
+        if student_id != room["host_id"] and student_id not in room["players"]:
+            return jsonify({"ok": False, "error": "room_not_found"})
+        q_index = data.get("q_index")
+        if room["state"] != "reveal" or not isinstance(q_index, int) or isinstance(q_index, bool) or q_index != room["current_q"]:
+            return jsonify({"ok": False, "error": "not_reportable"})
+        q = room["questions"][q_index]
+        if (q.get("kind") or "choice") == "order" or not q.get("choices"):
+            return jsonify({"ok": False, "error": "not_reportable"})
+        choices = list(q["choices"])
+        correct = choices[q["correct_index"]]
+        question = q.get("question")
+        pool_items = list(q.get("report_pool") or [])
+        pool_title = "誤答プール（" + (q.get("report_pool_kind") or "不明") + "）" if pool_items else "誤答プール"
+        deck_filename = q.get("source_deck_filename")
+        number = q_index + 1
+    deck_name = ""
+    if deck_filename:
         try:
-            send_discord_dm(guild_id, REPORT_PROBLEM_ADMIN_STUDENT_ID, "4択の選択肢の報告", body)
-            sent = True
-        except Exception as e:
-            print(f"[WARN] 選択肢報告のDM送信に失敗: {e}")
-    if not sent:
+            _d, _ = get_card_file_for_guild(deck_filename, guild_id)
+            deck_name = (_d or {}).get("name") or ""
+        except Exception:
+            deck_name = ""
+    letters = "ABCDEFGH"
+    choice_lines = "\n".join(f"{letters[i]}. {_clip_report(c, 120)}" for i, c in enumerate(choices))
+    head = (
+        f"【4択の選択肢の報告（みんなでクイズ）】{_clip_report(nickname, 40) or '（不明）'} さんから\n"
+        f"デッキ: {_clip_report(deck_name, 80) or '（デッキ由来ではない問題）'}\nクイズの問題番号: {number}\n"
+        f"問題: {_clip_report(question) or '（問題文なし・画像のみ）'}\n答え: {_clip_report(correct)}\n表示された選択肢:\n{choice_lines}"
+    )
+    if not _send_choice_report(guild_id, "4択の選択肢の報告", head, pool_title, pool_items):
         return jsonify({"ok": False, "error": "send_failed"})
     return jsonify({"ok": True})
 
