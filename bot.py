@@ -8907,7 +8907,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
             # ★ 追加：選択肢の報告（/quiz_report_choices）で管理者へ送るための、誤答の候補プール全体
             #   （クライアントには送らない。_quiz_question_payloadは項目を明示的に選んで返す）
             "report_pool": [d for d in (cpool if cpool else pool) if d != correct][:QUIZ_REPORT_POOL_MAX],
-            "report_pool_kind": "Claude生成の誤答プール" if cpool else "デッキ内の解答プール（綴り類似度で選抜）",
+            "report_pool_kind": "Claude生成の誤答プール" if cpool else "デッキ内の解答プール（この中から選抜。AI強化後は選択肢がこの外の場合あり）",
             "question": card["question"].strip(),
             "choices": choices,
             "correct_index": choices.index(correct),
@@ -9520,19 +9520,25 @@ def _send_choice_report(guild_id, dm_title, head, pool_title, pool_items):
             cur = (cur + "\n" + ln) if cur else ln
     if cur:
         chunks.append(cur)
-    chunks = chunks[:8]
+    if len(chunks) > 8:
+        chunks = chunks[:8]
+        chunks[-1] = chunks[-1][:1850] + "\n…（長いため以降は省略）"
     guild = bot.get_guild(guild_id)
     if guild:
         config = load_config(guild_id)
         ch_id = (config or {}).get("mod_log_channel_id")
         ch = guild.get_channel(ch_id) if ch_id else None
         if ch is not None:
+            sent_n = 0
             try:
                 for body in chunks:
                     _quiz_discord_run(ch.send(body, allowed_mentions=discord.AllowedMentions.none()))
+                    sent_n += 1
                 return True
             except Exception as e:
                 print(f"[WARN] 選択肢報告のチャンネル送信に失敗: {e}")
+                if sent_n:
+                    return False  # 一部は送信済み。DMで全件を送り直すと重複するため打ち切る
     try:
         for body in chunks:
             send_discord_dm(guild_id, REPORT_PROBLEM_ADMIN_STUDENT_ID, dm_title, body)
@@ -9568,17 +9574,18 @@ def report_choices():
     if _is_safe_deck_filename(deck_filename) and isinstance(card_id, str) and card_id:
         cache, _ = local_get(cardmaker_choice_cache_filename(deck_filename))
         cv = ((cache or {}).get("cards") or {}).get(card_id) if isinstance(cache, dict) else None
-        if isinstance(cv, dict) and isinstance(cv.get("pool"), list) and cv["pool"]:
-            pool_title, pool_items = "誤答プール（Claude生成）", [str(p) for p in cv["pool"]]
+        if (isinstance(cv, dict) and isinstance(cv.get("pool"), list) and cv["pool"]
+                and cv.get("a") == str(data.get("answer") or "").strip()[:200]):
+            pool_title, pool_items = "誤答プール（Claude生成）", [str(p) for p in cv["pool"]][:QUIZ_REPORT_POOL_MAX]
     if not pool_items and isinstance(data.get("pool"), list):
-        pool_title = "誤答プール（綴り類似度で選抜した候補）"
-        pool_items = [str(p) for p in data["pool"] if str(p or "").strip()][:QUIZ_REPORT_POOL_MAX]
+        pool_title = "誤答プール（クライアントが4択作成に使った候補）"
+        pool_items = [str(p) for p in data["pool"][:QUIZ_REPORT_POOL_MAX] if str(p or "").strip()]
     head = (
         f"【4択の選択肢の報告】{_clip_report(nickname, 40) or '（不明）'} さんから\n"
         f"デッキ: {deck_name}\n問題番号: {number}\n問題: {question}\n答え: {answer}\n表示された選択肢:\n{choice_lines}"
     )
-    if not _send_choice_report(guild_id, "4択の選択肢の報告", head, pool_title, pool_items):
-        return jsonify({"ok": False, "error": "send_failed"})
+    # 送信（Discord APIのレート制限で数秒かかりうる）は裏で行い、受け付けた時点で応答する
+    threading.Thread(target=_send_choice_report, args=(guild_id, "4択の選択肢の報告", head, pool_title, pool_items), daemon=True).start()
     return jsonify({"ok": True})
 
 @app.route("/quiz_report_choices", methods=["POST"])
@@ -9590,7 +9597,7 @@ def quiz_report_choices():
         return err
     if rate_limited("quiz_report_choices", 20):
         return rate_limit_response()
-    code = (data.get("code") or "").strip().upper()
+    code = str(data.get("code") or "").strip().upper()
     with QUIZ_ROOMS_LOCK:
         room, err = _quiz_get_room_or_error(code, guild_id)
         if err:
@@ -9624,8 +9631,7 @@ def quiz_report_choices():
         f"デッキ: {_clip_report(deck_name, 80) or '（デッキ由来ではない問題）'}\nクイズの問題番号: {number}\n"
         f"問題: {_clip_report(question) or '（問題文なし・画像のみ）'}\n答え: {_clip_report(correct)}\n表示された選択肢:\n{choice_lines}"
     )
-    if not _send_choice_report(guild_id, "4択の選択肢の報告", head, pool_title, pool_items):
-        return jsonify({"ok": False, "error": "send_failed"})
+    threading.Thread(target=_send_choice_report, args=(guild_id, "4択の選択肢の報告", head, pool_title, pool_items), daemon=True).start()
     return jsonify({"ok": True})
 
 @app.route("/cardmaker_ai_distractors", methods=["POST"])
