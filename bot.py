@@ -8335,10 +8335,22 @@ def _question_word_bank(question: str, answer: str) -> list:
       語群の他の項目（記号付きのまま）から作るため、正解だけ形式が違って見抜かれることもない。"""
     q = str(question or "").replace("　", " ")
     bank = []
-    for m in re.finditer(r"(?:^|[ /])([ァ-ヶ①-⑳])[ ]+([^/]+?)(?=\s*/|\s*$)", q, flags=re.M):
-        item = m.group(1) + " " + m.group(2).strip()
-        if item not in bank:
-            bank.append(item)
+    for line in q.split("\n"):
+        if "/" not in line:
+            continue
+        parts = line.split("/")
+        for k, part in enumerate(parts):
+            part = part.strip()
+            if k == 0:
+                # 先頭の項目は直前に問題文が付いている（「…答えなさい。 ア 潜る」）。最後の「記号 語」から取る
+                m = re.match(r"^(?:.*\s)?([ァ-ヶ①-⑳])\s+(\S.*)$", part)
+            else:
+                m = re.match(r"^([ァ-ヶ①-⑳])\s+(\S.*)$", part)
+            if not m or m.group(2).lstrip().startswith(("）", ")")):
+                continue
+            item = m.group(1) + " " + m.group(2).strip()
+            if item not in bank:
+                bank.append(item)
     ans = re.sub(r"\s+", " ", str(answer or "").replace("　", " ")).strip()
     if len(bank) >= 4 and ans in bank:
         return bank
