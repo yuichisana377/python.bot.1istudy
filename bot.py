@@ -9585,7 +9585,7 @@ def report_choices():
         f"デッキ: {deck_name}\n問題番号: {number}\n問題: {question}\n答え: {answer}\n表示された選択肢:\n{choice_lines}"
     )
     # 送信（Discord APIのレート制限で数秒かかりうる）は裏で行い、受け付けた時点で応答する
-    threading.Thread(target=_send_choice_report, args=(guild_id, "4択の選択肢の報告", head, pool_title, pool_items), daemon=True).start()
+    _threading.Thread(target=_send_choice_report, args=(guild_id, "4択の選択肢の報告", head, pool_title, pool_items), daemon=True).start()
     return jsonify({"ok": True})
 
 @app.route("/quiz_report_choices", methods=["POST"])
@@ -9631,7 +9631,7 @@ def quiz_report_choices():
         f"デッキ: {_clip_report(deck_name, 80) or '（デッキ由来ではない問題）'}\nクイズの問題番号: {number}\n"
         f"問題: {_clip_report(question) or '（問題文なし・画像のみ）'}\n答え: {_clip_report(correct)}\n表示された選択肢:\n{choice_lines}"
     )
-    threading.Thread(target=_send_choice_report, args=(guild_id, "4択の選択肢の報告", head, pool_title, pool_items), daemon=True).start()
+    _threading.Thread(target=_send_choice_report, args=(guild_id, "4択の選択肢の報告", head, pool_title, pool_items), daemon=True).start()
     return jsonify({"ok": True})
 
 @app.route("/cardmaker_ai_distractors", methods=["POST"])
