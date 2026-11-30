@@ -109,6 +109,7 @@ CORS(app, resources={r"/*": {"origins": "*"}}, supports_credentials=False)
 #   ことで、ブラウザ・CDN・中間プロキシのどこでキャッシュされても
 #   確実に最新のデータが返るようにする。
 NO_CACHE_PATHS = {
+    "/admin_files", "/admin_file", "/admin_file_history", "/admin_file_rev",
     "/list_cards",
     "/get_card_set",
     "/list_folders",
@@ -13644,6 +13645,166 @@ migrate_cardmaker_data_to_guild(LEGACY_GUILD_ID)
 migrate_notices_data_to_guild(LEGACY_GUILD_ID)
 migrate_system_log_to_guild(LEGACY_GUILD_ID)
 _migrate_legacy_quiz_archive_decks()  # ★ guild_idを補う移行（上）の後で実行すること
+# ================================
+#  管理者専用API（2026/11/30）：サーバーのデータファイル閲覧（読み取り専用）
+#  ・(guild_id, student_id) が ADMIN_PAIRS に一致するメンバーのみ。
+#  ・対象は直下の*.json と notices/ words/ のみ（.env・bot.py等は不可）。
+#  ・パスワード/トークン等のキーは伏せ字にしてから返す。履歴はバックアップ用クローン(読み取りのみ)。
+#  ・公開の運用ログには記録しない。
+# ================================
+ADMIN_PAIRS = {("1509880344806162544", REPORT_PROBLEM_ADMIN_STUDENT_ID)}
+for _p in os.getenv("ADMIN_PAIRS", "").split(","):
+    if ":" in _p:
+        _g, _s = _p.strip().split(":", 1)
+        ADMIN_PAIRS.add((_g, _s))
+ADMIN_DISCORD_IDS = {x.strip() for x in os.getenv("ADMIN_DISCORD_IDS", "").split(",") if x.strip()}
+_ADMIN_SECRET_KEY_RE = re.compile(r"password|salt|token|secret|hash|api_?key|cookie|authorization|private", re.I)
+_ADMIN_MAX_BYTES = 3 * 1024 * 1024
+
+def _admin_guard():
+    gid, sid, err = require_member_session_get()
+    if err:
+        return err
+    if (str(gid), str(sid)) not in ADMIN_PAIRS:
+        return jsonify({"ok": False, "error": "not_admin"})
+    # 学籍番号の名乗りだけでは通さない：紐付くDiscordユーザーIDも一致必須（env未設定なら全拒否）
+    did = load_discord_login_links(int(gid)).get(sid)
+    if not did or str(did) not in ADMIN_DISCORD_IDS:
+        return jsonify({"ok": False, "error": "not_admin"})
+    return None
+
+def _admin_rel(rel):
+    """許可された相対パスなら正規化して返す。不正なら None。"""
+    if not isinstance(rel, str) or "\\" in rel or "\x00" in rel:
+        return None
+    if re.fullmatch(r"[^/]+\.json", rel) or re.fullmatch(r"(notices|words)/[^/]+", rel):
+        if rel.startswith(".") or ".." in rel:
+            return None
+        return rel
+    return None
+
+def _admin_abs(rel):
+    p = os.path.join(DATA_DIR, rel)
+    if os.path.islink(p) or not os.path.isfile(p):
+        return None
+    if not os.path.realpath(p).startswith(os.path.realpath(DATA_DIR) + os.sep):
+        return None
+    return p
+
+def _admin_mask(o):
+    if isinstance(o, dict):
+        return {k: ("***" if _ADMIN_SECRET_KEY_RE.search(str(k)) else _admin_mask(v)) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_admin_mask(v) for v in o]
+    if isinstance(o, str) and (o.startswith("data:") or len(o) > 5000):
+        return f"〔長い文字列 {len(o)}文字〕"
+    return o
+
+def _admin_render(raw):
+    """生バイト列 -> {"kind","data"/"text"}（マスク済み）。"""
+    text = raw.decode("utf-8", "replace")
+    try:
+        return {"kind": "json", "data": _admin_mask(json.loads(text))}
+    except Exception:
+        # 壊れたJSONは伏せ字にできないので本文を返さない
+        return {"kind": "text", "text": "（JSONとして読めないため表示しません）"}
+
+def _admin_pretty(r):
+    return json.dumps(r["data"], ensure_ascii=False, indent=2) if r["kind"] == "json" else r["text"]
+
+def _admin_git(args):
+    return subprocess.run(["git", "-C", BACKUP_REPO_DIR] + args, capture_output=True, timeout=15)
+
+@app.route("/admin_files", methods=["GET"])
+def admin_files():
+    err = _admin_guard()
+    if err:
+        return err
+    out = []
+    for name in os.listdir(DATA_DIR):
+        if _admin_rel(name) and _admin_abs(name):
+            st = os.stat(os.path.join(DATA_DIR, name))
+            out.append({"path": name, "size": st.st_size, "mtime": int(st.st_mtime)})
+    for sub in ("notices", "words"):
+        d = os.path.join(DATA_DIR, sub)
+        if os.path.isdir(d):
+            for name in os.listdir(d):
+                rel = f"{sub}/{name}"
+                if _admin_rel(rel) and _admin_abs(rel):
+                    st = os.stat(os.path.join(DATA_DIR, rel))
+                    out.append({"path": rel, "size": st.st_size, "mtime": int(st.st_mtime)})
+    out.sort(key=lambda x: x["path"])
+    return jsonify({"ok": True, "files": out})
+
+@app.route("/admin_file", methods=["GET"])
+def admin_file():
+    err = _admin_guard()
+    if err:
+        return err
+    rel = _admin_rel(request.args.get("path"))
+    p = _admin_abs(rel) if rel else None
+    if not p:
+        return jsonify({"ok": False, "error": "invalid_path"})
+    if os.path.getsize(p) > _ADMIN_MAX_BYTES:
+        return jsonify({"ok": False, "error": "too_large"})
+    with open(p, "rb") as f:
+        raw = f.read()
+    return jsonify({"ok": True, **_admin_render(raw)})
+
+@app.route("/admin_file_history", methods=["GET"])
+def admin_file_history():
+    err = _admin_guard()
+    if err:
+        return err
+    rel = _admin_rel(request.args.get("path"))
+    if not rel:
+        return jsonify({"ok": False, "error": "invalid_path"})
+    if not os.path.isdir(os.path.join(BACKUP_REPO_DIR, ".git")):
+        return jsonify({"ok": True, "commits": [], "no_repo": True})
+    try:
+        r = _admin_git(["log", "-n", "30", "--format=%H%x1f%cI", "--", f"data/{rel}"])
+    except Exception:
+        return jsonify({"ok": True, "commits": [], "no_repo": True})
+    commits = []
+    for line in r.stdout.decode("utf-8", "replace").splitlines():
+        h, _, t = line.partition("\x1f")
+        if re.fullmatch(r"[0-9a-f]{40}", h):
+            commits.append({"rev": h, "time": t})
+    return jsonify({"ok": True, "commits": commits})
+
+@app.route("/admin_file_rev", methods=["GET"])
+def admin_file_rev():
+    """mode=view: その時点の内容 / parent: 直前との差分 / current: 現在との差分（いずれもマスク後）"""
+    err = _admin_guard()
+    if err:
+        return err
+    rel = _admin_rel(request.args.get("path"))
+    rev = request.args.get("rev", "")
+    mode = request.args.get("mode", "view")
+    if not rel or not re.fullmatch(r"[0-9a-f]{40}", rev) or mode not in ("view", "parent", "current"):
+        return jsonify({"ok": False, "error": "invalid_request"})
+    def at(r):
+        res = _admin_git(["show", f"{r}:data/{rel}"])
+        if res.returncode != 0 or len(res.stdout) > _ADMIN_MAX_BYTES:
+            return None
+        return _admin_render(res.stdout)
+    try:
+        cur = at(rev)
+        if mode == "view":
+            return jsonify({"ok": True, **(cur or {"kind": "text", "text": ""})})
+        if mode == "parent":
+            old, new = at(rev + "~1"), cur
+        else:
+            p = _admin_abs(rel)
+            with open(p, "rb") as f:
+                old, new = cur, _admin_render(f.read())
+        a = _admin_pretty(old).splitlines() if old else []
+        b = _admin_pretty(new).splitlines() if new else []
+        lines = list(difflib.unified_diff(a, b, "前", "後", lineterm="", n=2))[:2000]
+        return jsonify({"ok": True, "kind": "diff", "lines": lines})
+    except Exception:
+        return jsonify({"ok": False, "error": "git_failed"})
+
 keep_alive()
 start_quiz_scheduler()
 
