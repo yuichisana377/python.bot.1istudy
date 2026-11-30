@@ -8335,7 +8335,7 @@ def _plain_answer(card) -> str:
       正解が分かってしまう（報告：英語コミュニケーション過去問 tiny）。選択肢では記号を外して揃える。
       問題文に「記号＋同じ語」が実在するときだけ外す（普通の答えを誤って削らないため）。"""
     ans = str(card.get("answer") or "").strip()
-    m = re.match(r"^(\S{1,2})[ 　]+(.+)$", ans)
+    m = re.match(r"^([ァ-ヶぁ-ん①-⑳])[ 　]+(.+)$", ans)  # 記号はカナ1字／丸数字のみ（to know・a baby等の英語を削らない）
     if m and (m.group(1) + " " + m.group(2)) in str(card.get("question") or "").replace("　", " "):
         return m.group(2).strip()
     return ans
