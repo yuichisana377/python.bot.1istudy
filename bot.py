@@ -8328,6 +8328,19 @@ def _quiz_review_json(room, player):
     right = sum(1 for it in items if it["correct"] is True)
     return {"items": items, "correct_count": right, "total": len(items)}
 
+def _plain_answer(card) -> str:
+    """答えが「ク 微小な」のように、問題文の語群の記号（ア・イ…／A・B…）付きで書かれている場合、
+    記号を除いた「微小な」を返す（それ以外は答えをそのまま返す）。
+    ★ 記号付きの正解だけが選択肢に混ざると、誤答（記号なしの単語）と形式が違うため一目で
+      正解が分かってしまう（報告：英語コミュニケーション過去問 tiny）。選択肢では記号を外して揃える。
+      問題文に「記号＋同じ語」が実在するときだけ外す（普通の答えを誤って削らないため）。"""
+    ans = str(card.get("answer") or "").strip()
+    m = re.match(r"^(\S{1,2})[ 　]+(.+)$", ans)
+    if m and (m.group(1) + " " + m.group(2)) in str(card.get("question") or "").replace("　", " "):
+        return m.group(2).strip()
+    return ans
+
+
 def _pick_distractors(correct: str, pool: list, k: int, ranked: bool = False) -> list:
     """
     正解(correct)に対する誤答をpoolからk個選ぶ。
@@ -8914,13 +8927,13 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         if kind == "order":  # 作成済みの問題（並び替え・選択式カード由来）はそのまま使う
             questions.append(card)
             continue
-        correct = card["answer"].strip()
+        correct = _plain_answer(card)  # ★ 語群の記号（「ク 」等）は外して誤答と形式を揃える
         pool = list(dict.fromkeys(  # 同じ答え文言の重複を除去しつつ順序を保つ
-            c["answer"].strip() for c in cards if c is not card and c["answer"].strip() != correct
+            _plain_answer(c) for c in cards if c is not card and _plain_answer(c) != correct
         ))
         # ★ 同じ型の問題（生産国→国など）の答えが4件以上あれば、それだけから選ぶ（CardMakerの即席4択と同じ考え方）
         _same = list(dict.fromkeys(
-            c["answer"].strip() for c in cards if c is not card and c["answer"].strip() != correct
+            _plain_answer(c) for c in cards if c is not card and _plain_answer(c) != correct
             and _q_tail(c.get("question")) == _q_tail(card.get("question"))
         ))
         if len(_same) >= 4:
