@@ -7762,7 +7762,7 @@ QUIZ_MAX_QUESTIONS = 30
 QUIZ_MAX_SOURCE_DECKS = 30  # ★ 追加：「デッキから自動作成」で一度に選べるデッキ数の上限（フォルダ選択で一気に増えうるため）
 QUIZ_ANSWER_BASE_POINTS = 100  # ★ 変更：1問の最大点（出題直後に正解した場合）。時間とともに QUIZ_ANSWER_MIN_POINTS まで減る（Kahoot方式）
 QUIZ_DELIVERY_COMP_MAX_SEC = 1.5   # ★ 追加：「画面に問題が出てから押すまで」の申告(shown_elapsed_ms)で、押した時刻基準より短く数えてよい最大秒数（配信遅延の補償の上限）
-QUIZ_SCORE_TIME_FLOOR_SEC = 2.5    # ★ 追加：サーバーに届いた時点の経過時間より、得点用の経過時間を短くしてよい最大秒数（申告の不正・誤差の上限）
+QUIZ_SCORE_TIME_FLOOR_SEC = 2.0    # ★ 追加：サーバーに届いた時点の経過時間より、得点用の経過時間を短くしてよい最大秒数（申告の不正・誤差の上限）。pressed_at_msの既存のさかのぼり上限(2秒)と同じ値なので、申告を足しても不正の余地は従来より広がらない
 QUIZ_ANSWER_MIN_POINTS = 50    # 制限時間ぎりぎりで正解した場合の点（最大点の半分）
 
 # ★ 追加：ローカルAI（Ollama）による「デッキから自動作成」誤答の強化（任意機能）。
