@@ -188,7 +188,9 @@ def handle_preflight():
     if request.method == "OPTIONS":
         res = make_response()
         res.headers["Access-Control-Allow-Origin"]  = "*"
-        res.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        res.headers["Access-Control-Allow-Methods"] = (
+            "GET, PUT, OPTIONS" if request.path == "/cardmaker_private_vault" else "GET, POST, OPTIONS"
+        )
         res.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         return res, 200
 
