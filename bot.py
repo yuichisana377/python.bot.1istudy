@@ -6507,12 +6507,13 @@ def cardmaker_private_vault():
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify(ok=False, error="invalid_vault"), 400
-        revision, salt, ciphertext = (data.get(k) for k in ("revision", "salt", "ciphertext"))
+        revision, decks = data.get("revision"), data.get("decks")
         if (type(revision) is not int or not 0 <= revision < 2**53 - 1
-                or not isinstance(salt, str) or not re.fullmatch(r"[0-9a-f]{32}", salt)
-                or not isinstance(ciphertext, str) or not 40 <= len(ciphertext) <= 30 * 1024 * 1024
-                or len(ciphertext) % 4 or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", ciphertext)):
+                or not isinstance(decks, list)
+                or any(not isinstance(deck, dict) or not isinstance(deck.get("id"), str)
+                       or deck.get("filename") or not isinstance(deck.get("cards"), list) for deck in decks)):
             return jsonify(ok=False, error="invalid_vault"), 400
+        payload = json.dumps(decks, ensure_ascii=True, separators=(",", ":"))
 
     db = sqlite3.connect(os.path.join(DATA_DIR, "cardmaker_private.sqlite3"))
     owner = (str(guild_id), str(student_id))
@@ -6528,17 +6529,19 @@ def cardmaker_private_vault():
                 "SELECT revision, salt, ciphertext FROM vaults WHERE guild = ? AND student = ?", owner
             ).fetchone()
             if request.method == "GET":
-                return jsonify(ok=True, revision=row[0], salt=row[1], ciphertext=row[2]) if row else jsonify(ok=True, revision=0)
+                if row and row[1]:
+                    return jsonify(ok=True, revision=row[0], salt=row[1], ciphertext=row[2])
+                return jsonify(ok=True, revision=row[0] if row else 0, decks=json.loads(row[2]) if row else [])
             # Treat a retry after a lost response as successful.
-            if row == (revision + 1, salt, ciphertext):
+            if row == (revision + 1, "", payload):
                 return jsonify(ok=True, revision=revision + 1)
             if revision != (row[0] if row else 0):
                 return jsonify(ok=False, error="vault_conflict"), 409
-            if row and salt != row[1]:
+            if row and row[1] and data.get("migrate_encrypted") is not True:
                 return jsonify(ok=False, error="invalid_vault"), 400
             db.execute(
                 "INSERT OR REPLACE INTO vaults VALUES (?, ?, ?, ?, ?)",
-                (*owner, revision + 1, salt, ciphertext),
+                (*owner, revision + 1, "", payload),
             )
         return jsonify(ok=True, revision=revision + 1)
     finally:
