@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import re
 import secrets
+import sqlite3
 import random
 import difflib
 import queue
@@ -118,6 +119,7 @@ NO_CACHE_PATHS = {
     "/list_in_progress",
     "/timer_state",
     "/get_study_data",
+    "/cardmaker_private_vault",
     "/deck_understanding",
     "/list_notices",
     "/quiz_state",
@@ -5272,7 +5274,7 @@ def _auto_report_error(kind: str, guild_id, page: str, message: str, diag: str =
 
 
 _AUTO_SKIP_ERRORS = {"not_logged_in", "too_many_attempts", "guild_membership_required", "invalid guild_id", "missing guild_id", "no_session", "superseded", "payload_too_large"}  # no_session/superseded: CardMakerのプレイ計測で画面が隠れている間に確定する正常動作（クライアントが自動で始め直す/止まる）
-_AUTO_SKIP_PATH_PREFIXES = ("/quiz_", "/timer_", "/report_", "/discord", "/request_", "/respond_")
+_AUTO_SKIP_PATH_PREFIXES = ("/quiz_", "/timer_", "/report_", "/discord", "/request_", "/respond_", "/cardmaker_private_vault")
 _AUTO_SKIP_KEYS = {"session_token", "token", "password"}
 
 
@@ -6490,6 +6492,58 @@ def get_card_set():
         })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
+
+@app.route("/cardmaker_private_vault", methods=["GET", "PUT"])
+def cardmaker_private_vault():
+    try:
+        guild_id = int(request.args["guild_id"])
+    except (KeyError, TypeError, ValueError):
+        return jsonify(ok=False, error="invalid guild_id"), 400
+    student_id, err = require_member_session(session_token_from_request(), guild_id)
+    if err:
+        return err
+
+    if request.method == "PUT":
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(ok=False, error="invalid_vault"), 400
+        revision, salt, ciphertext = (data.get(k) for k in ("revision", "salt", "ciphertext"))
+        if (type(revision) is not int or not 0 <= revision < 2**53 - 1
+                or not isinstance(salt, str) or not re.fullmatch(r"[0-9a-f]{32}", salt)
+                or not isinstance(ciphertext, str) or not 40 <= len(ciphertext) <= 30 * 1024 * 1024
+                or len(ciphertext) % 4 or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", ciphertext)):
+            return jsonify(ok=False, error="invalid_vault"), 400
+
+    db = sqlite3.connect(os.path.join(DATA_DIR, "cardmaker_private.sqlite3"))
+    owner = (str(guild_id), str(student_id))
+    try:
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS vaults (
+                guild TEXT NOT NULL, student TEXT NOT NULL, revision INTEGER NOT NULL,
+                salt TEXT NOT NULL, ciphertext TEXT NOT NULL, PRIMARY KEY (guild, student)
+            )""")
+            if request.method == "PUT":
+                db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT revision, salt, ciphertext FROM vaults WHERE guild = ? AND student = ?", owner
+            ).fetchone()
+            if request.method == "GET":
+                return jsonify(ok=True, revision=row[0], salt=row[1], ciphertext=row[2]) if row else jsonify(ok=True, revision=0)
+            # Treat a retry after a lost response as successful.
+            if row == (revision + 1, salt, ciphertext):
+                return jsonify(ok=True, revision=revision + 1)
+            if revision != (row[0] if row else 0):
+                return jsonify(ok=False, error="vault_conflict"), 409
+            if row and salt != row[1]:
+                return jsonify(ok=False, error="invalid_vault"), 400
+            db.execute(
+                "INSERT OR REPLACE INTO vaults VALUES (?, ?, ?, ?, ?)",
+                (*owner, revision + 1, salt, ciphertext),
+            )
+        return jsonify(ok=True, revision=revision + 1)
+    finally:
+        db.close()
+
 
 @app.route("/save_cards", methods=["POST"])
 def save_cards():
