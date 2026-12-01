@@ -7764,6 +7764,7 @@ QUIZ_MAX_SOURCE_DECKS = 30  # ★ 追加：「デッキから自動作成」で�
 QUIZ_STREAK_INTERVAL = 3
 QUIZ_STREAK_BONUS_POINTS = 10
 QUIZ_STREAK_BONUS_STEP = 5
+QUIZ_CHALLENGE_POINTS = 150
 QUIZ_ANSWER_BASE_POINTS = 100  # ★ 変更：1問の最大点（出題直後に正解した場合）。時間とともに QUIZ_ANSWER_MIN_POINTS まで減る（Kahoot方式）
 QUIZ_DELIVERY_COMP_MAX_SEC = 1.5   # ★ 追加：「画面に問題が出てから押すまで」の申告(shown_elapsed_ms)で、押した時刻基準より短く数えてよい最大秒数（配信遅延の補償の上限）
 QUIZ_SCORE_TIME_FLOOR_SEC = 2.0    # ★ 追加：サーバーに届いた時点の経過時間より、得点用の経過時間を短くしてよい最大秒数（申告の不正・誤差の上限）。pressed_at_msの既存のさかのぼり上限(2秒)と同じ値なので、申告を足しても不正の余地は従来より広がらない
@@ -7848,6 +7849,11 @@ def _quiz_autoadvance_locked(room, now):
             room["intro_started_at"] = None
             room["extra_time_sec"] = 0
             room["extend_votes"] = set()
+            if _quiz_is_challenge(room):
+                room["challenge_scores"] = {
+                    pid: p["score"] for pid, p in _quiz_active_players(room)
+                    if not p.get("calibrating")
+                }
         elif room["state"] == "question":
             # ★ 途中参加でまだ「見学中」（active_from_q未到達）の人は、全員回答済み
             #   判定の分母・分子どちらからも除外する（回答できないため待たせ続けてしまう）。
@@ -7882,6 +7888,7 @@ def _quiz_autoadvance_locked(room, now):
                 if not p.get("cur_correct"):
                     p["correct_streak"] = 0
                 p["played_q"] = p.get("played_q", 0) + 1
+            _quiz_settle_challenge_locked(room)
             _quiz_finish_calibration_locked(active_players)
             room["state"] = "reveal"
             room["reveal_started_at"] = now
@@ -7910,6 +7917,7 @@ def _quiz_autoadvance_locked(room, now):
                 p["cur_correct"] = None
                 p["cur_answered_at"] = None
                 p["cur_points"] = None
+                p.pop("cur_challenge_bonus", None)
             if is_last_question:
                 room["state"] = "ended"
                 room["ended_at"] = now
@@ -8112,6 +8120,30 @@ def _quiz_finish_calibration_locked(active_players):
             p["score"] = round(Fraction(sum(scores), len(scores)))
         p["calibrating"] = False
 
+def _quiz_is_challenge(room):
+    return room["current_q"] in room.get("challenge_indices", ())
+
+
+def _quiz_settle_challenge_locked(room):
+    scores = room.pop("challenge_scores", None)
+    if not scores:
+        return
+    leader_score = max(scores.values())
+    players = room["players"]
+    leader_correct = any(
+        score == leader_score and players.get(pid, {}).get("cur_correct")
+        for pid, score in scores.items()
+    )
+    percent = 50 if leader_correct else 80
+    for pid, score in scores.items():
+        player = players.get(pid)
+        if player is not None and player.get("cur_points"):
+            bonus = (leader_score - score) * percent // 100
+            player["cur_challenge_bonus"] = bonus
+            player["score"] += bonus
+            player["cur_points"] += bonus
+
+
 def _quiz_streak_bonus(streak):
     milestones, remainder = divmod(streak, QUIZ_STREAK_INTERVAL)
     if milestones < 1 or remainder:
@@ -8250,6 +8282,7 @@ def _quiz_room_snapshot_raw(room, student_id):
             "intro_duration_sec": QUIZ_INTRO_DURATION_SEC,
             # ★ 追加：ボーナス問題なら「第N問」の時点から予告する（盛り上げるため）
             "is_bonus": room["current_q"] in room.get("bonus_indices", set()),
+            "is_challenge": _quiz_is_challenge(room),
         })
     elif room["state"] == "ranking":
         # ★ 追加：正解発表の後、次の問題に進む前に見せる「途中経過」。
@@ -8269,7 +8302,9 @@ def _quiz_room_snapshot_raw(room, student_id):
         question_payload = _quiz_question_payload(q, revealed)
         # ★ 追加：ボーナス問題（正解時の得点2倍）かどうかをクライアントにも知らせる
         #   （画面に「ボーナス問題！2倍！」等を表示するため。得点計算自体はquiz_answer側）。
-        if room["current_q"] in room.get("bonus_indices", set()):
+        if _quiz_is_challenge(room):
+            question_payload["is_challenge"] = True
+        elif room["current_q"] in room.get("bonus_indices", set()):
             question_payload["is_bonus"] = True
         # ★ 正解番号は、発表(reveal)されるまでは誰にも渡さない（レスポンスを
         #   devtools等で覗かれてカンニングされるのを防ぐ）。ホストも今は
@@ -8325,6 +8360,7 @@ def _quiz_room_snapshot_raw(room, student_id):
                     if player.get("cur_points"):
                         snap["your_points"] = player["cur_points"]
                         snap["your_streak_bonus"] = _quiz_streak_bonus(player.get("correct_streak", 0))
+                        snap["your_challenge_bonus"] = player.get("cur_challenge_bonus", 0)
                     snap["your_streak"] = player.get("correct_streak", 0)
     elif room["state"] == "ended":
         snap["review"] = _quiz_review_json(room, room["players"].get(student_id))
@@ -9381,23 +9417,15 @@ def _quiz_discord_ensure_watcher():
         QUIZ_DISCORD_WATCHER_STARTED = True
     Thread(target=_quiz_discord_watch_loop, daemon=True).start()
 
-def _auto_bonus_indices(guild_id, questions):
-    """★ 追加（2026/11/28）：普段の学習データから「わからない率」が高い問題を選び、得点2倍の対象にする。
-    ・対象は全体の5〜10%（乱数で決める）。最低1問。10問未満の部屋はボーナス無し。
-    ・各問題の source_deck_filename / source_card_id（デッキから作った問題のみ持つ）を、
-      全生徒の study_data（seen/unsure）で集計。2人以上が学習していて、わからない率が0より大きい問題だけが候補。
-    ・候補の中から、率の高い順に（同率は乱数で）上位を選ぶ。失敗しても部屋の作成は止めない。"""
+def _quiz_unsure_rates(guild_id, questions):
+    """問題ごとに、2人以上の学習記録がある場合の「わからない率」を返す。"""
     try:
-        n = len(questions)
-        if n < 10:
-            return set()
-        want = max(1, round(n * random.uniform(0.05, 0.10)))
         prefix = f"study_data_{guild_id}_"
         stats = {}  # (deck, card) -> [学習した人数, わからない人数]
         wanted = {(q.get("source_deck_filename"), q.get("source_card_id")) for q in questions
                   if q.get("source_deck_filename") and q.get("source_card_id")}
         if not wanted:
-            return set()
+            return {}
         decks = {d for d, _ in wanted}
         for name in os.listdir(DATA_DIR):
             if not (name.startswith(prefix) and name.endswith(".json")):
@@ -9410,7 +9438,7 @@ def _auto_bonus_indices(guild_id, questions):
                 unsure_map = data.get("unsure", {}) or {}
                 for dk in decks:
                     unsure_keys = set(unsure_map.get(dk) or [])
-                    for k in (seen_map.get(dk) or []):
+                    for k in set(seen_map.get(dk) or []):
                         if (dk, k) in wanted:
                             st = stats.setdefault((dk, k), [0, 0])
                             st[0] += 1
@@ -9418,16 +9446,52 @@ def _auto_bonus_indices(guild_id, questions):
                                 st[1] += 1
             except Exception:
                 continue
-        scored = []
+        rates = {}
         for i, q in enumerate(questions):
             st = stats.get((q.get("source_deck_filename"), q.get("source_card_id")))
-            if st and st[0] >= 2 and st[1] > 0:
-                scored.append((st[1] / st[0], random.random(), i))
-        scored.sort(reverse=True)
-        return {i for _, _, i in scored[:want]}
+            if st and st[0] >= 2:
+                rates[i] = st[1] / st[0]
+        return rates
     except Exception as ex:
-        print(f"[WARN] 自動ボーナス問題の選出に失敗しました: {ex}")
+        print(f"[WARN] クイズのわからない率の集計に失敗しました: {ex}")
+        return {}
+
+
+def _quiz_schedule_challenges(questions, unsure_rates):
+    """終盤にチャレンジ問題を分散し、学習記録のある問題を優先する。"""
+    total = len(questions)
+    start = (7 * total + 9) // 10
+    remaining = total - start
+    count = min(remaining, max(1, (8 * total + 50) // 100))
+    slots = [start + step * (remaining - 1) // (count + 1) for step in range(1, count + 1)]
+    preferred = sorted(unsure_rates, key=unsure_rates.get, reverse=True)[:count]
+    selected = set(preferred)
+    for index in slots:
+        if len(selected) == count:
+            break
+        selected.add(index)
+    if selected == set(slots):
+        return questions, unsure_rates, selected
+
+    chosen = iter(sorted(selected))
+    others = iter(i for i in range(total) if i not in selected)
+    challenge_indices = set(slots)
+    order = [next(chosen) if i in challenge_indices else next(others) for i in range(total)]
+    return (
+        [questions[i] for i in order],
+        {new: unsure_rates[old] for new, old in enumerate(order) if old in unsure_rates},
+        challenge_indices,
+    )
+
+
+def _auto_bonus_indices(questions, unsure_rates, challenge_indices):
+    if len(questions) < 10:
         return set()
+    want = max(1, round(len(questions) * random.uniform(0.05, 0.10)))
+    scored = [(rate, random.random(), i) for i, rate in unsure_rates.items()
+              if rate > 0 and i not in challenge_indices]
+    scored.sort(reverse=True)
+    return {i for _, _, i in scored[:want]}
 
 
 @app.route("/quiz_create", methods=["POST"])
@@ -9488,11 +9552,16 @@ def quiz_create():
     #   Web側の案内文とも整合させるため）。正解時の得点は quiz_answer() 側で
     #   このインデックス集合を見て2倍にする。
     bonus_mode = data.get("bonus_mode")
+    score_mode = "average" if (allow_late_join and data.get("score_mode") == "average") else "total"
+    unsure_rates = _quiz_unsure_rates(guild_id, questions) if score_mode == "total" or bonus_mode == "auto" else {}
+    challenge_indices = set()
+    if score_mode == "total":
+        questions, unsure_rates, challenge_indices = _quiz_schedule_challenges(questions, unsure_rates)
     bonus_indices = set()
     if bonus_mode == "auto":
         # ★ 追加（2026/11/28）：既定は「自動」。普段の学習（CardMaker）で「わからない」が付きやすい問題を
         #   全体の5〜10%（最低1問、10問未満の部屋は対象外）、得点2倍にする。学習データが無ければ何もしない。
-        bonus_indices = _auto_bonus_indices(guild_id, questions)
+        bonus_indices = _auto_bonus_indices(questions, unsure_rates, challenge_indices)
     elif bonus_mode in ("random", "last"):
         try:
             bonus_count = int(data.get("bonus_count"))
@@ -9500,11 +9569,12 @@ def quiz_create():
             return jsonify({"ok": False, "error": "invalid_bonus_count"})
         if bonus_count < 1:
             return jsonify({"ok": False, "error": "invalid_bonus_count"})
-        bonus_count = min(bonus_count, len(questions))  # ★ 問題数を超えて指定されても全問までに丸める
+        available = [i for i in range(len(questions)) if i not in challenge_indices]
+        bonus_count = min(bonus_count, len(available))
         if bonus_mode == "random":
-            bonus_indices = set(random.sample(range(len(questions)), bonus_count))
+            bonus_indices = set(random.sample(available, bonus_count))
         else:  # "last"
-            bonus_indices = set(range(len(questions) - bonus_count, len(questions)))
+            bonus_indices = set(available[len(available) - bonus_count:])
     elif bonus_mode not in (None, "", "none"):  # 未指定（旧クライアントの「なし」）はボーナス無し
         return jsonify({"ok": False, "error": "invalid_bonus_mode"})
 
@@ -9529,9 +9599,6 @@ def quiz_create():
     if err:
         return err
 
-    # 途中参加を許可するクイズだけ、平均点（1問あたり）での順位づけを選べる
-    score_mode = "average" if (allow_late_join and data.get("score_mode") == "average") else "total"
-
     now = time.time()
     with QUIZ_ROOMS_LOCK:
         _quiz_gc_locked(now)
@@ -9548,6 +9615,7 @@ def quiz_create():
             "questions": questions,
             "source": source,  # ★ "manual"のクイズだけ、終了時にCardMakerへアーカイブする
             "bonus_indices": bonus_indices,  # ★ 追加：得点が2倍になる問題（0-indexed）の集合
+            "challenge_indices": challenge_indices,
             "deck_names": deck_names,  # ★ 追加：待機画面に表示する対象デッキ名
             "kanji_count": sum(1 for _q in questions if _q.get("choices") and isinstance(_q.get("correct_index"), int) and 0 <= _q["correct_index"] < len(_q["choices"]) and _is_kanji_writing(_q.get("question"), _q["choices"][_q["correct_index"]])),
             "archived": False,
@@ -11064,7 +11132,9 @@ def quiz_answer():
             points = int(round(QUIZ_ANSWER_BASE_POINTS - (QUIZ_ANSWER_BASE_POINTS - QUIZ_ANSWER_MIN_POINTS) * _ratio))
             # ★ ホストの詳細設定「ボーナス問題」。対象の問題（room["bonus_indices"]、
             #   quiz_create参照）なら、時間減衰後の得点をまるごと2倍にする。
-            if room["current_q"] in room.get("bonus_indices", set()):
+            if _quiz_is_challenge(room):
+                points = QUIZ_CHALLENGE_POINTS
+            elif room["current_q"] in room.get("bonus_indices", set()):
                 points *= 2
             player["correct_streak"] = player.get("correct_streak", 0) + 1
             points += _quiz_streak_bonus(player["correct_streak"])
@@ -11191,6 +11261,7 @@ def quiz_end():
         # 出題中・正解発表中にホストが終了した場合も、その問題を振り返りに残す
         #   （出題中は回答済みの人だけ。発表中は未回答も含める）
         if room["state"] == "question":
+            _quiz_settle_challenge_locked(room)
             _quiz_record_history_locked(room, include_unanswered=False)
         elif room["state"] == "reveal":
             _quiz_record_history_locked(room, include_unanswered=True)
