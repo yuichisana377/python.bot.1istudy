@@ -7761,6 +7761,9 @@ QUIZ_RANKING_DURATION_SEC = 4   # ★ 追加：正解発表後、次の問題ま
 QUIZ_RANKING_INTERVAL = 5       # ★ 追加：途中経過を挟む間隔（問）。5問に1度だけ挟み、それ以外の問題後は挟まず直接次の問題へ進む
 QUIZ_MAX_QUESTIONS = 100  # 出題数セレクト(Quiz.html)の最大100問に合わせる
 QUIZ_MAX_SOURCE_DECKS = 30  # ★ 追加：「デッキから自動作成」で一度に選べるデッキ数の上限（フォルダ選択で一気に増えうるため）
+QUIZ_STREAK_INTERVAL = 3
+QUIZ_STREAK_BONUS_POINTS = 10
+QUIZ_STREAK_BONUS_STEP = 5
 QUIZ_ANSWER_BASE_POINTS = 100  # ★ 変更：1問の最大点（出題直後に正解した場合）。時間とともに QUIZ_ANSWER_MIN_POINTS まで減る（Kahoot方式）
 QUIZ_DELIVERY_COMP_MAX_SEC = 1.5   # ★ 追加：「画面に問題が出てから押すまで」の申告(shown_elapsed_ms)で、押した時刻基準より短く数えてよい最大秒数（配信遅延の補償の上限）
 QUIZ_SCORE_TIME_FLOOR_SEC = 2.0    # ★ 追加：サーバーに届いた時点の経過時間より、得点用の経過時間を短くしてよい最大秒数（申告の不正・誤差の上限）。pressed_at_msの既存のさかのぼり上限(2秒)と同じ値なので、申告を足しても不正の余地は従来より広がらない
@@ -7876,6 +7879,8 @@ def _quiz_autoadvance_locked(room, now):
                 room["first_correct_nickname"] = first_p["nickname"]
             # 平均点モード用：この問題にアクティブだった人の「出題された問題数」を数える
             for p in active_players:
+                if not p.get("cur_correct"):
+                    p["correct_streak"] = 0
                 p["played_q"] = p.get("played_q", 0) + 1
             _quiz_finish_calibration_locked(active_players)
             room["state"] = "reveal"
@@ -8107,6 +8112,13 @@ def _quiz_finish_calibration_locked(active_players):
             p["score"] = round(Fraction(sum(scores), len(scores)))
         p["calibrating"] = False
 
+def _quiz_streak_bonus(streak):
+    milestones, remainder = divmod(streak, QUIZ_STREAK_INTERVAL)
+    if milestones < 1 or remainder:
+        return 0
+    return QUIZ_STREAK_BONUS_POINTS + (milestones - 1) * QUIZ_STREAK_BONUS_STEP
+
+
 def _quiz_display_score(room, p, raw=False):
     """表示・順位づけに使う点数。score_mode=="average"（途中参加ありのクイズでホストが選ぶ）の
     ときは「1問あたりの平均点」（自分がアクティブだった問題数で割る。途中参加者が不利にならないため）。"""
@@ -8312,6 +8324,8 @@ def _quiz_room_snapshot_raw(room, student_id):
                     #   そのままフロントに渡す（表示側で倍率を再計算させない）。
                     if player.get("cur_points"):
                         snap["your_points"] = player["cur_points"]
+                        snap["your_streak_bonus"] = _quiz_streak_bonus(player.get("correct_streak", 0))
+                    snap["your_streak"] = player.get("correct_streak", 0)
     elif room["state"] == "ended":
         snap["review"] = _quiz_review_json(room, room["players"].get(student_id))
     return snap
@@ -11052,6 +11066,8 @@ def quiz_answer():
             #   quiz_create参照）なら、時間減衰後の得点をまるごと2倍にする。
             if room["current_q"] in room.get("bonus_indices", set()):
                 points *= 2
+            player["correct_streak"] = player.get("correct_streak", 0) + 1
+            points += _quiz_streak_bonus(player["correct_streak"])
             player["score"] += points
             player["cur_points"] = points  # ★ 追加：正解発表の「+○点」表示に実際の加点をそのまま使うため
         room["last_activity"] = now
