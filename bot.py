@@ -7849,10 +7849,12 @@ def _quiz_autoadvance_locked(room, now):
             # ★ 途中参加でまだ「見学中」（active_from_q未到達）の人は、全員回答済み
             #   判定の分母・分子どちらからも除外する（回答できないため待たせ続けてしまう）。
             active_players = [p for p in room["players"].values() if p.get("active_from_q", 0) <= room["current_q"]]
-            total = len(active_players)
-            answered = sum(1 for p in active_players if p["cur_answer"] is not None)
+            waiting_players = [p for p in active_players if p.get("idle_questions", 0) < 3]
             time_up = (now - room["question_started_at"]) >= _quiz_time_limit(room)
-            all_answered = total > 0 and answered >= total
+            all_answered = (
+                all(p["cur_answer"] is not None for p in waiting_players)
+                and any(p["cur_answer"] is not None for p in active_players)
+            )
             if not (time_up or all_answered):
                 return
             # ★ 「一番早く正解」した人を、サーバーに届いた順ではなく「押した時刻」で決める
@@ -7867,7 +7869,7 @@ def _quiz_autoadvance_locked(room, now):
                 bonus = QUIZ_FIRST_CORRECT_BONUS
                 if room["current_q"] in room.get("bonus_indices", set()):
                     bonus *= 2
-                if bonus:
+                if bonus and not first_p.get("calibrating"):
                     first_p["score"] += bonus
                     first_p["cur_points"] = (first_p.get("cur_points") or 0) + bonus
                 room["first_correct_id"] = first_p.get("id") or next((k for k, v in room["players"].items() if v is first_p), None)
@@ -7875,6 +7877,7 @@ def _quiz_autoadvance_locked(room, now):
             # 平均点モード用：この問題にアクティブだった人の「出題された問題数」を数える
             for p in active_players:
                 p["played_q"] = p.get("played_q", 0) + 1
+            _quiz_finish_calibration_locked(active_players)
             room["state"] = "reveal"
             room["reveal_started_at"] = now
             room["next_votes"] = set()
@@ -7891,6 +7894,12 @@ def _quiz_autoadvance_locked(room, now):
             room["first_correct_id"] = None
             room["first_correct_nickname"] = None
             _quiz_record_history_locked(room, include_unanswered=True)
+            next_votes = room.get("next_votes", set())
+            for pid, p in _quiz_active_players(room):
+                if p["cur_answer"] is not None or pid in next_votes:
+                    p["idle_questions"] = 0
+                else:
+                    p["idle_questions"] = p.get("idle_questions", 0) + 1
             for p in room["players"].values():
                 p["cur_answer"] = None
                 p["cur_correct"] = None
@@ -8068,6 +8077,36 @@ def _quiz_get_room_or_error(code, guild_id):
         return None, jsonify({"ok": False, "error": "room_not_found"})
     return room, None
 
+QUIZ_CALIBRATION_QUESTIONS = 4
+
+def _quiz_calibration_progress(p):
+    return p.get("played_q", 0) if p.get("calibrating") else None
+
+def _quiz_finish_calibration_locked(active_players):
+    finishing = [
+        p for p in active_players
+        if _quiz_calibration_progress(p) == QUIZ_CALIBRATION_QUESTIONS
+    ]
+    if not finishing:
+        return
+
+    from fractions import Fraction
+
+    def accuracy(p):
+        correct = sum(entry["correct"] is True for entry in p.get("history", {}).values())
+        correct += p.get("cur_correct") is True
+        return Fraction(correct, p["played_q"])
+
+    candidates = [(accuracy(p), p["score"]) for p in active_players if not p.get("calibrating")]
+    for p in finishing:
+        rate = accuracy(p)
+        distances = [(abs(candidate_rate - rate), score) for candidate_rate, score in candidates]
+        if distances:
+            closest = min(distance for distance, _ in distances)
+            scores = [score for distance, score in distances if distance == closest]
+            p["score"] = round(Fraction(sum(scores), len(scores)))
+        p["calibrating"] = False
+
 def _quiz_display_score(room, p, raw=False):
     """表示・順位づけに使う点数。score_mode=="average"（途中参加ありのクイズでホストが選ぶ）の
     ときは「1問あたりの平均点」（自分がアクティブだった問題数で割る。途中参加者が不利にならないため）。"""
@@ -8092,7 +8131,7 @@ def _quiz_rank_key(room, p):
     t = p.get("total_answer_time", 0.0)
     if room.get("score_mode") == "average":
         t = t / max(1, _quiz_played_n(room, p))
-    return (-_quiz_display_score(room, p, raw=True), t)
+    return (bool(p.get("calibrating")), -_quiz_display_score(room, p, raw=True), t)
 
 def _quiz_score_unit(room):
     return "点/問" if room.get("score_mode") == "average" else "点"
@@ -8113,7 +8152,8 @@ def _quiz_room_players_json(room):
             "text_color": p["text_color"],
             "score": _quiz_display_score(room, p),
             "score_unit": _quiz_score_unit(room),
-            "time_sec": round(_quiz_rank_key(room, p)[1], 1),
+            "calibration_progress": _quiz_calibration_progress(p),
+            "time_sec": round(_quiz_rank_key(room, p)[2], 1),
             "time_unit": time_unit,
         }
         for p in players
@@ -8142,6 +8182,7 @@ def _quiz_room_players_json_press_order(room):
             "text_color": p["text_color"],
             "score": _quiz_display_score(room, p),
             "score_unit": _quiz_score_unit(room),
+            "calibration_progress": _quiz_calibration_progress(p),
             "answered": answered,
             "correct": bool(p["cur_correct"]) if answered else None,
         })
@@ -10586,6 +10627,7 @@ def _quiz_add_player_locked(room, student_id, nickname):
         "cur_answered_at": None,
         "total_answer_time": 0.0,
         "active_from_q": active_from_q,
+        "calibrating": active_from_q > 0 and room.get("score_mode", "total") == "total",
         "wrong_indices": [],
     }
 
@@ -10988,7 +11030,7 @@ def quiz_answer():
             #   その時点でこのプレイヤーの不正解だった問題を、新しくできた過去問デッキへ
             #   裏で「わからない」として記録するために、問題インデックスだけ控えておく。
             player.setdefault("wrong_indices", []).append(room["current_q"])
-        if correct:
+        if correct and not player.get("calibrating"):
             # ★ 変更：Kahoot方式。出題直後の正解＝最大点、制限時間ぎりぎり＝最大点の半分まで
             #   直線的に減る。延長は考慮せず元の制限時間（room["time_limit_sec"]）を基準にし、
             #   延長で追加された時間に正解した場合は最低点とする。
