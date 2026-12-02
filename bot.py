@@ -9018,6 +9018,52 @@ def _quiz_choice_question_from_card(c, deck_filename):
         **_quiz_card_media(c),
     }
 
+# ★ 追加（2026/12/02）：一度クイズとしてプレイされた問題を、ランダム出題で出にくくする。
+#   「デッキから自動作成」で出題されるカードは、ホストがクイズを開始（quiz_start）するたびに
+#   guildごとの quiz_played_{guild_id}.json に「デッキ|カードid → プレイ回数」として記録し、
+#   次回以降の抽選（_build_deck_questions）では回数が多いほど選ばれにくい重みを付ける
+#   （完全には除外しない。カード数が少ない・出題数が多いデッキでも出題が足りなくならないように）。
+#   ★ 開始前（ロビー）で破棄されたルームは数えない。idの無い古いカードは対象外（重み1のまま）。
+QUIZ_PLAYED_WEIGHT_BASE = 0.25   # 1回プレイ済みごとに、選ばれやすさをこの倍率に下げる
+QUIZ_PLAYED_WEIGHT_MIN = 0.02
+
+def _quiz_played_filename(guild_id):
+    return f"quiz_played_{guild_id}.json"
+
+def _quiz_play_key(deck_filename, card_id):
+    return f"{deck_filename}|{card_id}"
+
+def _load_quiz_play_counts(guild_id):
+    data, _ = local_get(_quiz_played_filename(guild_id))
+    counts = data.get("counts") if isinstance(data, dict) else None
+    return counts if isinstance(counts, dict) else {}
+
+def _record_quiz_play(guild_id, questions, max_attempts=4):
+    """開始したクイズの問題（元デッキ・カードidを持つもの）のプレイ回数を1ずつ増やす。ベストエフォート。"""
+    keys = {_quiz_play_key(q.get("source_deck_filename"), q.get("source_card_id"))
+            for q in questions if q.get("source_deck_filename") and q.get("source_card_id")}
+    if not keys:
+        return
+    fn = _quiz_played_filename(guild_id)
+    for _ in range(max_attempts):
+        data, sha = local_get(fn)
+        if not isinstance(data, dict):
+            data = {}
+        counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
+        for k in keys:
+            counts[k] = int(counts.get(k, 0) or 0) + 1
+        data["counts"] = counts
+        try:
+            local_put_cas(fn, data, sha)
+            return
+        except DataWriteError:
+            continue
+
+def _weighted_sample_no_replace(items, weights, k):
+    """重み付きの非復元抽出（Efraimidis-Spirakis）。重みが大きいほど選ばれやすい。"""
+    keyed = sorted(((random.random() ** (1.0 / max(w, 1e-9)), i) for i, w in enumerate(weights)), reverse=True)
+    return [items[i] for _, i in keyed[:k]]
+
 def _build_deck_questions(guild_id, deck_filenames, num_questions):
     """単語カードのデッキ（表面=question／裏面=answer）から、答えをシャッフルした
     4択問題を自動生成する。
@@ -9102,7 +9148,19 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
     n = min(num_questions, len(candidates)) if num_questions else len(candidates)
     n = max(1, min(n, QUIZ_MAX_QUESTIONS, len(candidates)))
 
-    picked = random.sample(candidates, n)
+    # ★ 追加：一度クイズとしてプレイされたカードは出にくくする（重み付き抽選）
+    _play_counts = _load_quiz_play_counts(guild_id)
+    def _cand_weight(cand):
+        kind_, obj = cand
+        if kind_ == "choice":
+            df, cid = obj.get("_src_deck_filename"), obj.get("_src_card_id")
+        else:
+            df, cid = obj.get("source_deck_filename"), obj.get("source_card_id")
+        if not (df and cid):
+            return 1.0
+        cnt = int(_play_counts.get(_quiz_play_key(df, cid), 0) or 0)
+        return max(QUIZ_PLAYED_WEIGHT_MIN, QUIZ_PLAYED_WEIGHT_BASE ** cnt)
+    picked = _weighted_sample_no_replace(candidates, [_cand_weight(c) for c in candidates], n)
     questions = []
     for kind, card in picked:
         if kind == "order":  # 作成済みの問題（並び替え・選択式カード由来）はそのまま使う
@@ -11104,6 +11162,12 @@ def quiz_start():
             p["cur_answered_at"] = None
         room["last_activity"] = now
         snap = _quiz_room_snapshot(room, student_id)
+        _started_questions = list(room["questions"])
+    # ★ 追加：プレイ済み記録（次回以降のランダム出題で出にくくする。失敗してもクイズは止めない）
+    try:
+        _record_quiz_play(guild_id, _started_questions)
+    except Exception as e:
+        print(f"[WARN] クイズのプレイ記録に失敗: {e}")
     # ★ 遅延低減：カウントダウン開始を、他の端末のポーリング待ちなしで即座に知らせる
     notify_change(guild_id)
     return jsonify({"ok": True, "room": snap, "server_now": int(now * 1000)})
