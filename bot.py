@@ -9155,6 +9155,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         cnt = int(_play_counts.get(_quiz_play_key(df, cid), 0) or 0)
         return max(QUIZ_PLAYED_WEIGHT_MIN, QUIZ_PLAYED_WEIGHT_BASE ** cnt)
     picked = _weighted_sample_no_replace(candidates, [_cand_weight(c) for c in candidates], n)
+    _lab_ids = {id(c) for c in cards if _card_label_distractors(c) is not None}  # 記号の答えのカード（誤答プールから除外）
     questions = []
     for kind, card in picked:
         if kind == "order":  # 作成済みの問題（並び替え・選択式カード由来）はそのまま使う
@@ -9163,13 +9164,13 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         correct = card["answer"].strip()
         pool = list(dict.fromkeys(  # 同じ答え文言の重複を除去しつつ順序を保つ
             c["answer"].strip() for c in cards if c is not card and c["answer"].strip() != correct
-            and _card_label_distractors(c) is None
+            and id(c) not in _lab_ids
         ))
         # ★ 同じ型の問題（生産国→国など）の答えが4件以上あれば、それだけから選ぶ（CardMakerの即席4択と同じ考え方）
         _same = list(dict.fromkeys(
             c["answer"].strip() for c in cards if c is not card and c["answer"].strip() != correct
             and _q_tail(c.get("question")) == _q_tail(card.get("question"))
-            and _card_label_distractors(c) is None
+            and id(c) not in _lab_ids
         ))
         if len(_same) >= 4:
             pool = _same
@@ -10390,7 +10391,7 @@ def _card_label_distractors(card):
     # （答えの1文字が問題文のどこかに偶然含まれるだけでは判定しない）
     for s in _LABEL_ANSWER_SETS:
         if ans in s:
-            heads = sum(1 for ch in s if re.search(r"(?:^|[\s(（「【・/])" + re.escape(ch) + r"(?:[\s.)）．:：、]|$)", q))
+            heads = sum(1 for ch in s if re.search(r"(?:(?:^|\n)[ \t　]*" + re.escape(ch) + r"|(?:^|[\s(（「【・/])" + re.escape(ch) + r"(?:[\s.)）．:：、]|$))", q))
             if heads >= 3:
                 return sibs
     if card.get("imgs_q") or re.search(r"[上下左右次]の図|図[中１-９1-9ア-エA-D]|地図|グラフ|写真|イラスト|模式図|断面図", q):
