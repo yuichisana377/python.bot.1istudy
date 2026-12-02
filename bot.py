@@ -9701,7 +9701,7 @@ def quiz_create():
         if bonus_count < 1:
             return jsonify({"ok": False, "error": "invalid_bonus_count"})
         available = [i for i in range(len(questions)) if i not in challenge_indices]
-        bonus_count = min(bonus_count, len(available), 5)  # ボーナス問題は最大5問まで
+        bonus_count = min(bonus_count, len(available))
         if bonus_mode == "random":
             bonus_indices = set(random.sample(available, bonus_count))
         else:  # "last"
@@ -10807,7 +10807,7 @@ def quiz_list_rooms():
                 "question_count": len(room["questions"]),
                 "state": room["state"],  # "lobby" | "countdown" | "intro" | "question" | "reveal"
                 "current_q": room["current_q"] if room["state"] != "lobby" else None,
-                "allow_late_join": bool(room.get("allow_late_join")),
+                "allow_late_join": bool(room.get("allow_late_join")) and not _quiz_late_join_closed(room),
                 "created_at": room["created_at"],
             })
     # ★ 新しく作られたルームほど上に来るようにする（参加者が今開催中のものを探しやすいように）
@@ -10817,6 +10817,14 @@ def quiz_list_rooms():
     for r in rooms:
         del r["created_at"]  # フロントには不要な内部情報なので落とす
     return jsonify({"ok": True, "rooms": rooms})
+
+def _quiz_late_join_closed(room):
+    """途中参加の締切：計測（QUIZ_CALIBRATION_QUESTIONS問）を行う合計点モードでは、
+    参加後に最低5問（計測4問＋1問）残っていないと参加できない（残りが最後の4問以下なら締切）。"""
+    if room["state"] == "lobby" or room.get("score_mode", "total") != "total":
+        return False
+    start = room["current_q"] + 1 if room["state"] in ("question", "reveal", "ranking") else room["current_q"]
+    return len(room["questions"]) - start < QUIZ_CALIBRATION_QUESTIONS + 1
 
 def _quiz_add_player_locked(room, student_id, nickname):
     """QUIZ_ROOMS_LOCK保持中に呼ぶ。参加可否の判定後、プレイヤーを追加する（quiz_join・quiz_guest_join共通）。"""
@@ -10938,6 +10946,8 @@ def quiz_guest_join():
             return err
         if room["state"] == "ended" or (room["state"] != "lobby" and not room.get("allow_late_join")):
             return jsonify({"ok": False, "error": "quiz_already_started"})
+        if _quiz_late_join_closed(room):
+            return jsonify({"ok": False, "error": "quiz_already_started"})
         if login_sid and (login_sid == room["host_id"] or login_sid in room["players"] or login_sid in (room.get("guest_accounts") or {}).values()):
             return jsonify({"ok": False, "error": "account_already_in_room"})
         if sum(1 for pid in room["players"] if _is_guest_id(pid)) >= QUIZ_GUEST_MAX_PER_ROOM:
@@ -11018,6 +11028,8 @@ def quiz_join():
             if room["state"] == "ended":
                 return jsonify({"ok": False, "error": "quiz_already_started"})
             if room["state"] != "lobby" and not room.get("allow_late_join"):
+                return jsonify({"ok": False, "error": "quiz_already_started"})
+            if student_id not in room["players"] and _quiz_late_join_closed(room):
                 return jsonify({"ok": False, "error": "quiz_already_started"})
             _quiz_add_player_locked(room, student_id, nickname)
             _quiz_device_claim_locked(room, student_id, data.get("device"), now, True)
