@@ -9592,7 +9592,7 @@ def _quiz_schedule_challenges(questions, unsure_rates):
     total = len(questions)
     start = (7 * total + 9) // 10
     remaining = total - start
-    count = min(remaining, max(1, (8 * total + 50) // 100))
+    count = min(remaining, max(1, (15 * total + 50) // 100))  # ★ 変更：全体の約8%→約15%（逆転しやすくするため）
     slots = [start + step * (remaining - 1) // (count + 1) for step in range(1, count + 1)]
     preferred = sorted(unsure_rates, key=unsure_rates.get, reverse=True)[:count]
     selected = set(preferred)
