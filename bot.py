@@ -8251,13 +8251,13 @@ def _quiz_score_unit(room):
     return "点/問" if room.get("score_mode") == "average" else "点"
 
 def _quiz_room_players_json(room):
-    """スコア順（全体順位）の一覧。同点の場合は、それまでの回答時間の合計
-    （total_answer_time）が短い方＝素早く押せていた方を上位にする。
+    """スコア順（全体順位）の一覧。同点の場合は、1問あたりの平均回答時間
+    （total_answer_time÷参加した問題数）が短い方＝素早く押せていた方を上位にする。
     ロビー・"ranking"（途中経過）画面・最終結果("ended")で使う共通の並び順。"""
     players = sorted(room["players"].values(), key=lambda p: _quiz_rank_key(room, p))
     # 同点時の順位決めに使った回答時間も一緒に返して順位表に出す
     # （平均点モードでは1問あたりの平均、それ以外は合計。単位はクライアントに渡す）
-    time_unit = "秒/問" if room.get("score_mode") == "average" else "秒"
+    time_unit = "秒/問"  # 順位づけは全モードで1問あたりの平均回答時間（_quiz_rank_key）
     return [
         {
             "id": p["id"],
@@ -11436,7 +11436,7 @@ def quiz_leave():
         left = room["players"].pop(student_id, None)
         if (left is not None and room.get("state") in ("question", "reveal")
                 and left.get("active_from_q", 0) <= room["current_q"]
-                and (left.get("cur_answer") is not None or room["state"] == "question")):
+                ):
             # ★ 追加：回答済みのまま退出しても、その問題を精算する（平均点の分母・連続正解のリセットを避けられないように）。
             #   reveal中の played_q は既に加算済み。振り返り用の記録は退出者だけ取りこぼすのでここで控える。
             if room["state"] == "question":
