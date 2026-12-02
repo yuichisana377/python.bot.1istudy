@@ -8334,6 +8334,8 @@ def _quiz_room_snapshot_raw(room, student_id):
             # ★ 追加：ボーナス問題なら「第N問」の時点から予告する（盛り上げるため）
             "is_bonus": room["current_q"] in room.get("bonus_indices", set()),
             "is_challenge": _quiz_is_challenge(room),
+            # ★ 追加：問題画像の枚数だけ先に渡す（画像本体をクライアントが先読みして、出題時の待ちを無くすため。枚数は答えにならない）
+            "intro_img_count_q": int((room["questions"][room["current_q"]] if 0 <= room["current_q"] < len(room["questions"]) else {}).get("img_count_q") or 0),
         })
     elif room["state"] == "ranking":
         # ★ 追加：正解発表の後、次の問題に進む前に見せる「途中経過」。
@@ -8857,6 +8859,9 @@ def _ai_enhance_quiz_room_choices(code, guild_id, deck_filenames):
 #   毎回巨大なJSONになってしまうため、問題には「枚数」だけを控え、本体は
 #   /quiz_question_image で1枚ずつ（ルーム参加者だけに）返す。
 QUIZ_IMAGE_KINDS = {"q": "imgs_q", "a": "imgs_a", "e": "imgs_e"}
+QUIZ_IMG_CARD_CACHE_TTL_SEC = 120
+_QUIZ_IMG_CARD_CACHE = {}  # (guild_id, deck_filename, card_id) -> (取得時刻, カードdict)
+_QUIZ_IMG_CARD_CACHE_LOCK = _threading.Lock()
 QUIZ_EXPLANATION_MAX_LEN = 2000
 
 
@@ -11126,7 +11131,8 @@ def quiz_question_image():
             _pl = room["players"].get(student_id)
             _ok_img = (0 <= q_index < len(room["questions"])) and _pl is not None and q_index in (_pl.get("history") or {})
         else:
-            allowed_states = ("question", "reveal") if kind == "q" else ("reveal",)
+            # ★ 問題画像は「第N問」表示中(intro)からも取れる（クライアントの先読み用。出題前でも問題画像は答えにならない）
+            allowed_states = ("intro", "question", "reveal") if kind == "q" else ("reveal",)
             _ok_img = room["state"] in allowed_states and q_index == room["current_q"] \
                 and 0 <= q_index < len(room["questions"])
         if not _ok_img:
@@ -11137,13 +11143,25 @@ def quiz_question_image():
         count = int(q.get(f"img_count_{kind}") or 0)
     if not deck_filename or not card_id or not (0 <= img_index < count):
         return jsonify({"ok": False, "error": "image_not_found"})
-    data, _ = get_card_file_for_guild(deck_filename, guild_id)
-    card = None
-    if isinstance(data, dict):
-        for c in data.get("cards", []):
-            if isinstance(c, dict) and c.get("id") == card_id:
-                card = c
-                break
+    # ★ 全員が同じ問題の画像を同時に取りに来るので、デッキ全体（画像込みで数MBになりうる）の
+    #   読み込み・JSON解析を毎回やり直さず、カード1枚分を短時間だけ覚えておく。
+    _ck = (guild_id, deck_filename, card_id)
+    _now = time.time()
+    with _QUIZ_IMG_CARD_CACHE_LOCK:
+        _hit = _QUIZ_IMG_CARD_CACHE.get(_ck)
+        card = _hit[1] if (_hit and _now - _hit[0] < QUIZ_IMG_CARD_CACHE_TTL_SEC) else None
+    if card is None:
+        data, _ = get_card_file_for_guild(deck_filename, guild_id)
+        if isinstance(data, dict):
+            for c in data.get("cards", []):
+                if isinstance(c, dict) and c.get("id") == card_id:
+                    card = c
+                    break
+        if card is not None:
+            with _QUIZ_IMG_CARD_CACHE_LOCK:
+                if len(_QUIZ_IMG_CARD_CACHE) >= 24:
+                    _QUIZ_IMG_CARD_CACHE.clear()
+                _QUIZ_IMG_CARD_CACHE[_ck] = (_now, card)
     imgs = _quiz_card_images(card, kind) if card else []
     if not (0 <= img_index < len(imgs)):
         return jsonify({"ok": False, "error": "image_not_found"})
