@@ -7822,10 +7822,10 @@ QUIZ_MAX_QUESTIONS = 100  # 出題数セレクト(Quiz.html)の最大100問に�
 QUIZ_MAX_SOURCE_DECKS = 30  # ★ 追加：「デッキから自動作成」で一度に選べるデッキ数の上限（フォルダ選択で一気に増えうるため）
 QUIZ_STREAK_INTERVAL = 3
 QUIZ_STREAK_BONUS_POINTS = 10
-QUIZ_STREAK_BONUS_STEP = 5
+QUIZ_STREAK_BONUS_STEP = 0   # ★ 変更：連答ボーナスは一律（3問連続ごとに同額。以前は回数が増えるほど加算していた）
 QUIZ_CHALLENGE_POINTS = 150
-QUIZ_CHALLENGE_GAP_PERCENT_LEADER_CORRECT = 40
-QUIZ_CHALLENGE_GAP_PERCENT_LEADER_MISSED = 65
+QUIZ_CHALLENGE_GAP_PERCENT_LEADER_CORRECT = 60
+QUIZ_CHALLENGE_GAP_PERCENT_LEADER_MISSED = 70
 QUIZ_ANSWER_BASE_POINTS = 100  # ★ 変更：1問の最大点（出題直後に正解した場合）。時間とともに QUIZ_ANSWER_MIN_POINTS まで減る（Kahoot方式）
 QUIZ_DELIVERY_COMP_MAX_SEC = 1.5   # ★ 追加：「画面に問題が出てから押すまで」の申告(shown_elapsed_ms)で、押した時刻基準より短く数えてよい最大秒数（配信遅延の補償の上限）
 QUIZ_SCORE_TIME_FLOOR_SEC = 2.0    # ★ 追加：サーバーに届いた時点の経過時間より、得点用の経過時間を短くしてよい最大秒数（申告の不正・誤差の上限）。pressed_at_msの既存のさかのぼり上限(2秒)と同じ値なので、申告を足しても不正の余地は従来より広がらない
@@ -8262,6 +8262,7 @@ def _quiz_room_players_json(room):
         {
             "id": p["id"],
             "nickname": p["nickname"],
+            "guest": _is_guest_id(p["id"]),  # ★ 追加：ゲスト参加者の目印（画面に小さく表示するため）
             "color": p["color"],
             "text_color": p["text_color"],
             "score": _quiz_display_score(room, p),
@@ -8292,6 +8293,7 @@ def _quiz_room_players_json_press_order(room):
         result.append({
             "id": p["id"],
             "nickname": p["nickname"],
+            "guest": _is_guest_id(p["id"]),  # ★ 追加：ゲスト参加者の目印（画面に小さく表示するため）
             "color": p["color"],
             "text_color": p["text_color"],
             "score": _quiz_display_score(room, p),
@@ -9615,7 +9617,7 @@ def _quiz_schedule_challenges(questions, unsure_rates):
 def _auto_bonus_indices(questions, unsure_rates, challenge_indices):
     if len(questions) < 10:
         return set()
-    want = max(1, round(len(questions) * random.uniform(0.05, 0.10)))
+    want = max(1, round(len(questions) * random.uniform(0.08, 0.12)))
     scored = [(rate, random.random(), i) for i, rate in unsure_rates.items()
               if rate > 0 and i not in challenge_indices]
     scored.sort(reverse=True)
@@ -9688,7 +9690,7 @@ def quiz_create():
     bonus_indices = set()
     if bonus_mode == "auto":
         # ★ 追加（2026/11/28）：既定は「自動」。普段の学習（CardMaker）で「わからない」が付きやすい問題を
-        #   全体の5〜10%（最低1問、10問未満の部屋は対象外）、得点2倍にする。学習データが無ければ何もしない。
+        #   全体の約10%（8〜12%、最低1問、10問未満の部屋は対象外）、得点2倍にする。学習データが無ければ何もしない。
         bonus_indices = _auto_bonus_indices(questions, unsure_rates, challenge_indices)
     elif bonus_mode in ("random", "last"):
         try:
