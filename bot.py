@@ -8242,9 +8242,9 @@ def _quiz_played_n(room, p):
 def _quiz_rank_key(room, p):
     """順位づけのキー。平均点モードでは、同点時の比較も「1問あたりの平均回答時間」にして、
     参加した問題数が少ない途中参加者が累計時間の短さだけで有利にならないようにする。"""
-    t = p.get("total_answer_time", 0.0)
-    if room.get("score_mode") == "average":
-        t = t / max(1, _quiz_played_n(room, p))
+    # ★ 変更：合計点モードでも1問あたりの平均回答時間で比べる（参加問題数が少ない途中参加者が、
+    #   累計時間の短さだけで補正元の人より上位になるのを防ぐ）
+    t = p.get("total_answer_time", 0.0) / max(1, _quiz_played_n(room, p))
     return (bool(p.get("calibrating")), -_quiz_display_score(room, p, raw=True), t)
 
 def _quiz_score_unit(room):
@@ -9592,7 +9592,7 @@ def _quiz_schedule_challenges(questions, unsure_rates):
     total = len(questions)
     start = (7 * total + 9) // 10
     remaining = total - start
-    count = min(remaining, max(1, (15 * total + 50) // 100))  # ★ 変更：全体の約8%→約15%（逆転しやすくするため）
+    count = min(remaining, max(1, (10 * total + 50) // 100))  # ★ 変更：全体の約8%→約10%（増やしすぎると序盤の得点が無意味になるため15%から戻した）
     slots = [start + step * (remaining - 1) // (count + 1) for step in range(1, count + 1)]
     preferred = sorted(unsure_rates, key=unsure_rates.get, reverse=True)[:count]
     selected = set(preferred)
@@ -10827,6 +10827,14 @@ def _quiz_add_player_locked(room, student_id, nickname):
         active_from_q = room["current_q"] + 1
     else:
         active_from_q = room["current_q"]
+    # ★ 追加：退出した人が再参加した場合は、得点・履歴を引き継ぐ（退出→再参加で補正をやり直して得点を振り直せないように）
+    prev = (room.get("left_players") or {}).pop(student_id, None)
+    if prev is not None:
+        prev["active_from_q"] = active_from_q
+        for k in ("cur_answer", "cur_correct", "cur_points", "cur_answered_at"):
+            prev[k] = None
+        room["players"][student_id] = prev
+        return
     room["players"][student_id] = {
         "id": student_id,
         "nickname": nickname,
@@ -11399,6 +11407,10 @@ def quiz_end():
         if room["state"] == "question":
             _quiz_settle_challenge_locked(room)
             _quiz_record_history_locked(room, include_unanswered=False)
+            # ★ 追加：回答済みの人は今の問題の点が既に入っているので、平均点の分母にも数える
+            for _p in room["players"].values():
+                if _p.get("cur_answer") is not None:
+                    _p["played_q"] = _p.get("played_q", 0) + 1
         elif room["state"] == "reveal":
             _quiz_record_history_locked(room, include_unanswered=True)
         room["state"] = "ended"
@@ -11421,7 +11433,9 @@ def quiz_leave():
             return err
         if _quiz_stale_device_locked(room, student_id, data.get("device")):
             return jsonify({"ok": False, "error": "moved_to_other_device"})
-        room["players"].pop(student_id, None)
+        left = room["players"].pop(student_id, None)
+        if left is not None:
+            room.setdefault("left_players", {})[student_id] = left  # ★ 再参加時に引き継ぐ
         (room.get("guest_accounts") or {}).pop(student_id, None)
         room.get("extend_votes", set()).discard(student_id)
         room.get("next_votes", set()).discard(student_id)
@@ -12880,6 +12894,17 @@ def backup_data_to_github():
             src_sub = os.path.join(DATA_DIR, sub)
             if os.path.isdir(src_sub):
                 shutil.copytree(src_sub, os.path.join(dest, sub))
+        # ★ 追加：非公開デッキ（SQLite）もバックアップする（サーバーのディスクが唯一の保存先のため）。
+        #   稼働中でも一貫したコピーが取れるよう、sqlite3のbackup APIを使う。
+        priv = os.path.join(DATA_DIR, "cardmaker_private.sqlite3")
+        if os.path.isfile(priv):
+            _src = sqlite3.connect(priv)
+            _dst = sqlite3.connect(os.path.join(dest, "cardmaker_private.sqlite3"))
+            try:
+                _src.backup(_dst)
+            finally:
+                _dst.close()
+                _src.close()
 
         # 3) 前回から変化が無ければコミットしない（空コミットの量産を防ぐ）
         status = _run_git(["status", "--porcelain"], cwd=BACKUP_REPO_DIR)
