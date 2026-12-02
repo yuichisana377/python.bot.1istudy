@@ -9169,6 +9169,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         _same = list(dict.fromkeys(
             c["answer"].strip() for c in cards if c is not card and c["answer"].strip() != correct
             and _q_tail(c.get("question")) == _q_tail(card.get("question"))
+            and _card_label_distractors(c) is None
         ))
         if len(_same) >= 4:
             pool = _same
@@ -10382,9 +10383,19 @@ def _card_label_distractors(card):
         return None
     ans = str(card.get("answer") or "").strip()
     q = str(card.get("question") or "")
-    if not (card.get("imgs_q") or any(w in q for w in ("図", "地図", "グラフ", "表の")) or ans in q):
+    sibs = _label_answer_distractors(ans)
+    if not sibs:
         return None
-    return _label_answer_distractors(ans)
+    # 問題文に選択肢の見出し（「A」「B」「C」…が区切り付きで並ぶ）が3種類以上あれば、記号を選ぶ問題とみなす
+    # （答えの1文字が問題文のどこかに偶然含まれるだけでは判定しない）
+    for s in _LABEL_ANSWER_SETS:
+        if ans in s:
+            heads = sum(1 for ch in s if re.search(r"(?:^|[\s(（「【・/])" + re.escape(ch) + r"(?:[\s.)）．:：、]|$)", q))
+            if heads >= 3:
+                return sibs
+    if card.get("imgs_q") or re.search(r"[上下左右次]の図|図[中１-９1-9ア-エA-D]|地図|グラフ|写真|イラスト|模式図|断面図", q):
+        return sibs
+    return None
 
 
 def _label_answer_distractors(correct):
