@@ -9127,7 +9127,8 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
     # ★ 変更：並び替えカードは誤答プールが要らないので、4択が作れないデッキでも
     #   並び替えカードがあればそれだけで出題する。どちらも無ければ deck_too_small。
     if (len(cards) < 4 or len(unique_answers) < 4) and not (
-            cards and all((c.get("_src_deck_filename"), c.get("_src_card_id")) in claude_pools for c in cards)):
+            cards and all((c.get("_src_deck_filename"), c.get("_src_card_id")) in claude_pools
+                          or _label_answer_distractors(c["answer"].strip()) is not None for c in cards)):
         cards = []  # ★ 変更：全カードにClaudeの誤答プールがあるデッキは、答えの種類が少なくても4択にできる
     if not cards and not order_questions and not fixed_questions:
         return None, "deck_too_small"
@@ -9162,6 +9163,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         correct = card["answer"].strip()
         pool = list(dict.fromkeys(  # 同じ答え文言の重複を除去しつつ順序を保つ
             c["answer"].strip() for c in cards if c is not card and c["answer"].strip() != correct
+            and _label_answer_distractors(c["answer"].strip()) is None
         ))
         # ★ 同じ型の問題（生産国→国など）の答えが4件以上あれば、それだけから選ぶ（CardMakerの即席4択と同じ考え方）
         _same = list(dict.fromkeys(
@@ -9207,7 +9209,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
             # ★ 追加：選択肢の報告（/quiz_report_choices）で管理者へ送るための、誤答の候補プール全体
             #   （クライアントには送らない。_quiz_question_payloadは項目を明示的に選んで返す）
             "report_pool": [d for d in (cpool if cpool else pool) if d != correct][:QUIZ_REPORT_POOL_MAX],
-            "report_pool_kind": "問題文の語群（記号付き）" if _bank else "Claude生成の誤答プール" if cpool else "デッキ内の解答プール（この中から選抜。AI強化後は選択肢がこの外の場合あり）",
+            "report_pool_kind": "記号だけの答え（A〜D等を固定で出題）" if _label else "問題文の語群（記号付き）" if _bank else "Claude生成の誤答プール" if cpool else "デッキ内の解答プール（この中から選抜。AI強化後は選択肢がこの外の場合あり）",
             "question": card["question"].strip(),
             "choices": choices,
             "correct_index": choices.index(correct),
@@ -10341,7 +10343,7 @@ def _cardmaker_deck_answer_pool(cards):
         if card_type(c) != "normal":
             continue  # ★ 選択式・並び替えカードの解答は「4択にする」の誤答プールに使わない
         a = str(c.get("answer") or "").strip()
-        if a and a not in seen:
+        if a and a not in seen and _label_answer_distractors(a) is None:  # 記号だけの答えは他カードの誤答に混ぜない
             seen.add(a)
             pool.append(a)
     return pool
@@ -10380,7 +10382,9 @@ def _label_answer_distractors(correct):
         return None
     for s in _LABEL_ANSWER_SETS:
         if correct in s:
-            return [ch for ch in s[:5] if ch != correct][:3]
+            i = s.index(correct)
+            start = 0 if i < 4 else i - 3  # 正解を含む連続4文字（E なら B,C,D,E）。並びから正解がバレないようにする
+            return [ch for ch in s[start:start + 4] if ch != correct]
     return None
 
 
@@ -10460,7 +10464,7 @@ def _cardmaker_generate_choice_cache(guild_id, deck_filename, cards):
         keep = {}
         for cid, v in fallback.items():
             ov = _old_cards.get(cid) if isinstance(_old_cards, dict) else None
-            if (isinstance(ov, dict) and isinstance(ov.get("pool"), list) and ov["pool"]
+            if (not v.get("label") and isinstance(ov, dict) and isinstance(ov.get("pool"), list) and ov["pool"]
                     and ov.get("q") == str((_by_id.get(cid) or {}).get("question") or "").strip()[:200]
                     and ov.get("a") == v["correct"][:200]):
                 keep[cid] = {"pool": ov["pool"], "q": ov["q"], "a": ov["a"]}
