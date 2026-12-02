@@ -8192,7 +8192,7 @@ def _quiz_settle_challenge_locked(room):
     leader_score = max(scores.values())
     players = room["players"]
     leader_correct = any(
-        score == leader_score and players.get(pid, {}).get("cur_correct")
+        score == leader_score and (players.get(pid) or (room.get("left_players") or {}).get(pid) or {}).get("cur_correct")
         for pid, score in scores.items()
     )
     percent = (
@@ -11435,14 +11435,15 @@ def quiz_leave():
             return jsonify({"ok": False, "error": "moved_to_other_device"})
         left = room["players"].pop(student_id, None)
         if (left is not None and room.get("state") in ("question", "reveal")
-                and left.get("cur_answer") is not None and left.get("active_from_q", 0) <= room["current_q"]):
+                and left.get("active_from_q", 0) <= room["current_q"]
+                and (left.get("cur_answer") is not None or room["state"] == "question")):
             # ★ 追加：回答済みのまま退出しても、その問題を精算する（平均点の分母・連続正解のリセットを避けられないように）。
             #   reveal中の played_q は既に加算済み。振り返り用の記録は退出者だけ取りこぼすのでここで控える。
             if room["state"] == "question":
                 left["played_q"] = left.get("played_q", 0) + 1
                 if not left.get("cur_correct"):
                     left["correct_streak"] = 0
-            left.setdefault("history", {})[room["current_q"]] = {"correct": bool(left.get("cur_correct")), "answer": left.get("cur_answer")}
+            left.setdefault("history", {})[room["current_q"]] = {"correct": bool(left.get("cur_correct")) if left.get("cur_answer") is not None else None, "answer": left.get("cur_answer")}
         if left is not None:
             room.setdefault("left_players", {})[student_id] = left  # ★ 再参加時に引き継ぐ
         (room.get("guest_accounts") or {}).pop(student_id, None)
