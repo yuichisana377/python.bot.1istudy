@@ -6731,6 +6731,15 @@ def save_cards():
         if not isinstance(c, dict):
             continue
         old_c = existing_cards_by_id.get(c.get("id")) if c.get("id") else None
+        # ★ 修正（2026/12/02）：作成者が未記録の古いカード（同じidで保存済み）を
+        #   保存した本人のものにしてしまっていたため、古いデッキを他人が1回保存しただけで
+        #   全カードがその人のものになり所有者が奪われていた。未記録の旧カードは
+        #   最初の公開者（published_by）のものとして扱い、内容が変わったときだけ上書きする。
+        _legacy_pub = existing_published_by if isinstance(existing_published_by, dict) else {}
+        if old_c and not old_c.get("created_by_id") and _legacy_pub.get("id"):
+            old_c = dict(old_c)
+            old_c["created_by_id"] = _legacy_pub.get("id")
+            old_c["created_by_nickname"] = _legacy_pub.get("nickname")
         if old_c and old_c.get("created_by_id"):
             c["created_by_id"] = old_c.get("created_by_id")
             c["created_by_nickname"] = old_c.get("created_by_nickname")
