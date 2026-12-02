@@ -9128,7 +9128,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
     #   並び替えカードがあればそれだけで出題する。どちらも無ければ deck_too_small。
     if (len(cards) < 4 or len(unique_answers) < 4) and not (
             cards and all((c.get("_src_deck_filename"), c.get("_src_card_id")) in claude_pools
-                          or _label_answer_distractors(c["answer"].strip()) is not None for c in cards)):
+                          or _card_label_distractors(c) is not None for c in cards)):
         cards = []  # ★ 変更：全カードにClaudeの誤答プールがあるデッキは、答えの種類が少なくても4択にできる
     if not cards and not order_questions and not fixed_questions:
         return None, "deck_too_small"
@@ -9163,7 +9163,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         correct = card["answer"].strip()
         pool = list(dict.fromkeys(  # 同じ答え文言の重複を除去しつつ順序を保つ
             c["answer"].strip() for c in cards if c is not card and c["answer"].strip() != correct
-            and _label_answer_distractors(c["answer"].strip()) is None
+            and _card_label_distractors(c) is None
         ))
         # ★ 同じ型の問題（生産国→国など）の答えが4件以上あれば、それだけから選ぶ（CardMakerの即席4択と同じ考え方）
         _same = list(dict.fromkeys(
@@ -9178,7 +9178,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         cpool = None if _bank else claude_pools.get((card.get("_src_deck_filename"), card.get("_src_card_id")))
         if len(_bank) < 3:
             _bank = []
-        _label = _label_answer_distractors(correct)  # 答えが「C」等の記号だけ（図を見て選ぶ問題）
+        _label = _card_label_distractors(card)  # 答えが「C」等の記号だけ（図を見て選ぶ問題）
         if _label:
             cpool = None
             _bank = _label + [correct]  # 語群つき問題と同じ扱い（fixed_choices・AI差し替え対象外）
@@ -10343,7 +10343,7 @@ def _cardmaker_deck_answer_pool(cards):
         if card_type(c) != "normal":
             continue  # ★ 選択式・並び替えカードの解答は「4択にする」の誤答プールに使わない
         a = str(c.get("answer") or "").strip()
-        if a and a not in seen and _label_answer_distractors(a) is None:  # 記号だけの答えは他カードの誤答に混ぜない
+        if a and a not in seen and _card_label_distractors(c) is None:  # 記号だけの答えは他カードの誤答に混ぜない
             seen.add(a)
             pool.append(a)
     return pool
@@ -10372,6 +10372,19 @@ def _q_tail(q):
 
 
 _LABEL_ANSWER_SETS = ["ABCDEFGH", "abcdefgh", "アイウエオカキク", "12345678", "１２３４５６７８"]
+
+
+def _card_label_distractors(card):
+    """カード単位の判定：答えが記号1文字で、かつ「図・画像を見て選ぶ問題」らしいときだけ兄弟記号を返す。
+    （画像つき／問題文に「図・地図・グラフ・表」がある／問題文に選択肢の記号自体が含まれる、のいずれか。
+      「10の9乗のSI接頭語→G」「cos0→1」のような本物の1文字の答えを巻き込まないため）"""
+    if not isinstance(card, dict):
+        return None
+    ans = str(card.get("answer") or "").strip()
+    q = str(card.get("question") or "")
+    if not (card.get("imgs_q") or any(w in q for w in ("図", "地図", "グラフ", "表の")) or ans in q):
+        return None
+    return _label_answer_distractors(ans)
 
 
 def _label_answer_distractors(correct):
@@ -10415,7 +10428,7 @@ def _build_cardmaker_fallback_choices(cards):
         # ★ 変更（2026/11/28）：誤答はClaudeが作る方式になったため、デッキ内の解答の種類数による
         #   下限は撤廃した。デッキ内の候補が3件未満の小さなデッキは、即席4択（distractors=[]）を
         #   作れないが、Claudeのプールが作られれば使える（作られなければクライアントは4択にしない）。
-        _label = _label_answer_distractors(correct)
+        _label = _card_label_distractors(c)
         if _label:
             result[cid] = {"distractors": _label, "correct": correct, "candidates": [], "label": True}
             continue  # 記号だけの答えはAI（Claude・ローカル）に任せない
