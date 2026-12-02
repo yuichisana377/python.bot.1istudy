@@ -6696,36 +6696,13 @@ def save_cards():
     choice_mode = True if (cards and all(card_type(c) == "choice" for c in cards)) else None
     kanji_mode = kanji_mode and not choice_mode  # ★ 全カード選択式なら漢字デッキ（手書き）とは両立しない
 
-    # ★ 変更（2026/11/29）：カードごとの作成者は「最後に追加・内容変更した人」とする。
+    # ★ 変更（2026/12/02）：カードごとの作成者は「そのカードを新規に作った人」で固定。
+    #   既存カードの内容を編集しても作成者（＝所有者への寄与）は移らない。
+    # （旧：2026/11/29は「最後に追加・内容変更した人」だった）
     #   デッキの所有者は _deck_top_contributor（持ちカードが最多の人）なので、
     #   何回かに分けた編集でも累計で最多になった人に移る。
     #   変更なしの保存では作成者は変わらない。クイズ過去問（編集不可）は対象外。
     #   比較は旧カードにも同じ正規化をかけてから行う（形式差で誤検知しないため）。
-    import copy as _copy
-    _META_KEYS = ("created_by_id", "created_by_nickname")
-    def _card_core(cd):
-        # クライアントの cardToServerPayload と同じフィールド・既定値だけで比べる
-        # （保存済みデータとの形式差＝explanation無し/画像キー無し/旧correct_index等を
-        #   「変更」と誤検知しないため。前後の空白だけの違いも変更とみなさない）。
-        def _s(v):
-            return v.strip() if isinstance(v, str) else ("" if v is None else v)
-        def _l(v):
-            return [(_s(x) if isinstance(x, str) else x) for x in v] if isinstance(v, list) else []
-        t = cd.get("type") or card_type(cd)
-        sig = {"type": t, "question": _s(cd.get("question")), "answer": _s(cd.get("answer")),
-               "explanation": _s(cd.get("explanation")),
-               "imgs_q": cd.get("imgs_q") or [], "imgs_a": cd.get("imgs_a") or [], "imgs_e": cd.get("imgs_e") or []}
-        if t == "choice":
-            ci = cd.get("correct_indices")
-            if not isinstance(ci, list):
-                ci = [cd["correct_index"]] if isinstance(cd.get("correct_index"), int) else []
-            sig["choices"] = _l(cd.get("choices"))
-            sig["correct_indices"] = ci
-        elif t == "order":
-            sig["order_items"] = _l(cd.get("order_items"))
-            sig["order_distractors"] = _l(cd.get("order_distractors"))
-            sig["order_style"] = cd.get("order_style") or "list"
-        return sig
     _is_archive = bool((existing_data or {}).get("quiz_archive"))
     for i, c in enumerate(cards):
         if not isinstance(c, dict):
@@ -6743,12 +6720,6 @@ def save_cards():
         if old_c and old_c.get("created_by_id"):
             c["created_by_id"] = old_c.get("created_by_id")
             c["created_by_nickname"] = old_c.get("created_by_nickname")
-            if not _is_archive:
-                _old_norm = _copy.deepcopy(old_c)
-                _normalize_card_for_save(_old_norm, i)  # 返り値(エラー文字列)は比較には不要
-                if _card_core(c) != _card_core(_old_norm):
-                    c["created_by_id"] = _student_id
-                    c["created_by_nickname"] = _nickname
         else:
             c["created_by_id"] = _student_id
             c["created_by_nickname"] = _nickname
