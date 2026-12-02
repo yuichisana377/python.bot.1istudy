@@ -9121,7 +9121,7 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
                     and _cv.get("a") == str(c.get("answer") or "").strip()[:200]):
                 claude_pools[(deck_filename, c.get("id"))] = _cv["pool"]
             cards.append(c)
-    unique_answers = {c["answer"].strip() for c in cards}
+    unique_answers = {c["answer"].strip() for c in cards if _card_label_distractors(c) is None}  # 記号の答えは誤答プールに入らないので数えない
     # ★ 4択（正解1つ＋不正解3つ）を作るには、答えの異なり（ユニークな値）が
     #   最低4つ必要。html側の注意書き（「答えの種類が4つ以上あるデッキが必要」）と対応。
     # ★ 変更：並び替えカードは誤答プールが要らないので、4択が作れないデッキでも
@@ -10378,7 +10378,7 @@ _LABEL_ANSWER_SETS = ["ABCDEFGH", "abcdefgh", "アイウエオカキク", "12345
 
 def _card_label_distractors(card):
     """カード単位の判定：答えが記号1文字で、かつ「図・画像を見て選ぶ問題」らしいときだけ兄弟記号を返す。
-    （画像つき／問題文に「図・地図・グラフ・表」がある／問題文に選択肢の記号自体が含まれる、のいずれか。
+    （問題文に選択肢の見出し(A,B,C…／1,2,3…)が3種類以上ある／画像つき／問題文に「下の図・地図・グラフ・写真」等がある、のいずれか。
       「10の9乗のSI接頭語→G」「cos0→1」のような本物の1文字の答えを巻き込まないため）"""
     if not isinstance(card, dict):
         return None
@@ -10408,7 +10408,8 @@ def _label_answer_distractors(correct):
     for s in _LABEL_ANSWER_SETS:
         if correct in s:
             i = s.index(correct)
-            start = 0 if i < 4 else i - 3  # 正解を含む連続4文字（E なら B,C,D,E）。並びから正解がバレないようにする
+            # 正解を含む連続4文字。E以降は「正解が必ず最後」にならないよう窓の位置を毎回ずらす
+            start = 0 if i < 4 else random.randint(i - 3, min(i, len(s) - 4))
             return [ch for ch in s[start:start + 4] if ch != correct]
     return None
 
