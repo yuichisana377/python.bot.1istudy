@@ -9176,7 +9176,13 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
         cpool = None if _bank else claude_pools.get((card.get("_src_deck_filename"), card.get("_src_card_id")))
         if len(_bank) < 3:
             _bank = []
-        if _bank:
+        _label = _label_answer_distractors(correct)  # 答えが「C」等の記号だけ（図を見て選ぶ問題）
+        if _label:
+            cpool = None
+            _bank = _label + [correct]  # 語群つき問題と同じ扱い（fixed_choices・AI差し替え対象外）
+            distractors = list(_label)
+            pool = _label
+        elif _bank:
             # 正解の表示も語群と同じ空白の形に揃える（全角スペース・改行で見抜かれないように）
             correct = re.sub(r"\s+", " ", correct.replace("　", " ")).strip()
             distractors = _pick_distractors(correct, _bank, 3)
@@ -9192,7 +9198,10 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
                 return None, "deck_too_small"
             distractors = _pick_distractors(correct, pool, 3)
         choices = distractors + [correct]
-        random.shuffle(choices)
+        if _label:
+            choices.sort()  # A,B,C,D の順に並べる（記号の選択肢はシャッフルしない）
+        else:
+            random.shuffle(choices)
         questions.append({
             **({"fixed_choices": True} if (cpool or _bank) else {}),
             # ★ 追加：選択肢の報告（/quiz_report_choices）で管理者へ送るための、誤答の候補プール全体
