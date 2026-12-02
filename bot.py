@@ -8862,6 +8862,7 @@ QUIZ_IMAGE_KINDS = {"q": "imgs_q", "a": "imgs_a", "e": "imgs_e"}
 QUIZ_IMG_CARD_CACHE_TTL_SEC = 120
 _QUIZ_IMG_CARD_CACHE = {}  # (guild_id, deck_filename, card_id) -> (取得時刻, カードdict)
 _QUIZ_IMG_CARD_CACHE_LOCK = _threading.Lock()
+_QUIZ_IMG_CARD_LOAD_LOCK = _threading.Lock()
 QUIZ_EXPLANATION_MAX_LEN = 2000
 
 
@@ -11146,22 +11147,30 @@ def quiz_question_image():
     # ★ 全員が同じ問題の画像を同時に取りに来るので、デッキ全体（画像込みで数MBになりうる）の
     #   読み込み・JSON解析を毎回やり直さず、カード1枚分を短時間だけ覚えておく。
     _ck = (guild_id, deck_filename, card_id)
-    _now = time.time()
-    with _QUIZ_IMG_CARD_CACHE_LOCK:
-        _hit = _QUIZ_IMG_CARD_CACHE.get(_ck)
-        card = _hit[1] if (_hit and _now - _hit[0] < QUIZ_IMG_CARD_CACHE_TTL_SEC) else None
+    def _img_cache_lookup():
+        with _QUIZ_IMG_CARD_CACHE_LOCK:
+            _hit = _QUIZ_IMG_CARD_CACHE.get(_ck)
+            return _hit[1] if (_hit and time.time() - _hit[0] < QUIZ_IMG_CARD_CACHE_TTL_SEC) else None
+    card = _img_cache_lookup()
     if card is None:
-        data, _ = get_card_file_for_guild(deck_filename, guild_id)
-        if isinstance(data, dict):
-            for c in data.get("cards", []):
-                if isinstance(c, dict) and c.get("id") == card_id:
-                    card = c
-                    break
-        if card is not None:
-            with _QUIZ_IMG_CARD_CACHE_LOCK:
-                if len(_QUIZ_IMG_CARD_CACHE) >= 24:
-                    _QUIZ_IMG_CARD_CACHE.clear()
-                _QUIZ_IMG_CARD_CACHE[_ck] = (_now, card)
+        # ★ 同時に来た人が全員ファイルを読み直さないよう、読み込みは1人ずつにして、待った人は直前の人が入れたキャッシュを使う
+        with _QUIZ_IMG_CARD_LOAD_LOCK:
+            card = _img_cache_lookup()
+            if card is None:
+                data, _ = get_card_file_for_guild(deck_filename, guild_id)
+                if isinstance(data, dict):
+                    for c in data.get("cards", []):
+                        if isinstance(c, dict) and c.get("id") == card_id:
+                            card = c
+                            break
+                if card is not None:
+                    _now = time.time()
+                    with _QUIZ_IMG_CARD_CACHE_LOCK:
+                        for _k in [k for k, v in _QUIZ_IMG_CARD_CACHE.items() if _now - v[0] >= QUIZ_IMG_CARD_CACHE_TTL_SEC]:
+                            del _QUIZ_IMG_CARD_CACHE[_k]
+                        while len(_QUIZ_IMG_CARD_CACHE) >= 8:
+                            del _QUIZ_IMG_CARD_CACHE[min(_QUIZ_IMG_CARD_CACHE, key=lambda k: _QUIZ_IMG_CARD_CACHE[k][0])]
+                        _QUIZ_IMG_CARD_CACHE[_ck] = (_now, card)
     imgs = _quiz_card_images(card, kind) if card else []
     if not (0 <= img_index < len(imgs)):
         return jsonify({"ok": False, "error": "image_not_found"})
