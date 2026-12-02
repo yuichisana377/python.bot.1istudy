@@ -8159,7 +8159,7 @@ def _quiz_calibration_progress(p):
 def _quiz_finish_calibration_locked(active_players):
     finishing = [
         p for p in active_players
-        if _quiz_calibration_progress(p) == QUIZ_CALIBRATION_QUESTIONS
+        if (_quiz_calibration_progress(p) or 0) >= QUIZ_CALIBRATION_QUESTIONS
     ]
     if not finishing:
         return
@@ -11434,11 +11434,15 @@ def quiz_leave():
         if _quiz_stale_device_locked(room, student_id, data.get("device")):
             return jsonify({"ok": False, "error": "moved_to_other_device"})
         left = room["players"].pop(student_id, None)
-        if left is not None and room.get("state") == "question" and left.get("cur_answer") is not None:
-            # ★ 追加：回答済みのまま正解発表の前に退出しても、その問題を精算する（平均点の分母・連続正解のリセットを避けられないように）
-            left["played_q"] = left.get("played_q", 0) + 1
-            if not left.get("cur_correct"):
-                left["correct_streak"] = 0
+        if (left is not None and room.get("state") in ("question", "reveal")
+                and left.get("cur_answer") is not None and left.get("active_from_q", 0) <= room["current_q"]):
+            # ★ 追加：回答済みのまま退出しても、その問題を精算する（平均点の分母・連続正解のリセットを避けられないように）。
+            #   reveal中の played_q は既に加算済み。振り返り用の記録は退出者だけ取りこぼすのでここで控える。
+            if room["state"] == "question":
+                left["played_q"] = left.get("played_q", 0) + 1
+                if not left.get("cur_correct"):
+                    left["correct_streak"] = 0
+            left.setdefault("history", {})[room["current_q"]] = {"correct": bool(left.get("cur_correct")), "answer": left.get("cur_answer")}
         if left is not None:
             room.setdefault("left_players", {})[student_id] = left  # ★ 再参加時に引き継ぐ
         (room.get("guest_accounts") or {}).pop(student_id, None)
