@@ -8218,11 +8218,17 @@ def _quiz_streak_bonus(streak):
 def _quiz_display_score(room, p, raw=False):
     """表示・順位づけに使う点数。score_mode=="average"（途中参加ありのクイズでホストが選ぶ）の
     ときは「1問あたりの平均点」（自分がアクティブだった問題数で割る。途中参加者が不利にならないため）。"""
+    # ★ 追加：出題中(question)に回答済みの人の「今の問題の加点」は、正解発表(reveal)まで表示に含めない
+    #   （回答直後に点数が先に増えて、正誤がバレてしまうのを防ぐ。内部のscoreは即時加算のまま）
+    score = p["score"]
+    hide_cur = room.get("state") == "question" and p.get("cur_answer") is not None
+    if hide_cur:
+        score -= (p.get("cur_points") or 0)
     if room.get("score_mode") == "average":
-        n = _quiz_played_n(room, p)
-        v = p["score"] / n if n else 0
+        n = p.get("played_q", 0) if hide_cur else _quiz_played_n(room, p)
+        v = score / n if n else 0
         return v if raw else round(v, 1)
-    return p["score"]
+    return score
 
 def _quiz_played_n(room, p):
     """平均点の分母。reveal到達ごとに加算されるplayed_qに加え、出題中(question)で既に回答済みの
