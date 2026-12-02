@@ -10263,6 +10263,8 @@ def _cardmaker_claude_fill_pools(deck_filename, cards, fallback, old_cache):
     pools = {}
     todo = []
     for cid, v in fallback.items():
+        if v.get("label"):
+            continue  # 記号だけの答えはAIで作らない
         card = by_id.get(cid) or {}
         question = str(card.get("question") or "").strip()
         old = old_cards.get(cid) if isinstance(old_cards.get(cid), dict) else None
@@ -10305,7 +10307,7 @@ def _cardmaker_claude_fill_pools(deck_filename, cards, fallback, old_cache):
     current["claude_tries"] = tries
     for cid, pv in pools.items():
         current.setdefault("cards", {})[cid] = {"distractors": _pick_from_pool(pv["pool"]), "pool": pv["pool"], "q": pv["q"], "a": pv["a"]}
-    complete = all(cid in pools for cid in fallback)
+    complete = all(cid in pools or v.get("label") for cid, v in fallback.items())
     if not any_failed or tries >= 3:
         # 全バッチが正常応答なら（一部カードが3件未満で不採用でも）ローテーションを止める。
         # 毎回同じカードで再課金されるのを防ぐ。残りはローカルAIが1回だけ補う。
@@ -10352,6 +10354,21 @@ def _q_tail(q):
     return re.sub(r"\s", "", str(q or "")).rstrip("。．.？?！!")[-8:]
 
 
+_LABEL_ANSWER_SETS = ["ABCDEFGH", "abcdefgh", "アイウエオカキク", "12345678", "１２３４５６７８"]
+
+
+def _label_answer_distractors(correct):
+    """答えが「C」「ウ」「3」のような1文字の記号だけのカード（図・地図の画像を見て選ぶ問題）は、
+    同じ系列の他の記号（A,B,D…）を誤答にする。AIに任せると画像を見られず、無関係な語が出てくるため。
+    該当しなければNone。"""
+    if len(correct) != 1:
+        return None
+    for s in _LABEL_ANSWER_SETS:
+        if correct in s:
+            return [ch for ch in s[:5] if ch != correct][:3]
+    return None
+
+
 def _build_cardmaker_fallback_choices(cards):
     """各カードの即席4択（綴り類似度ベース、_pick_distractors）を組み立てる。
     戻り値: {card_id: {"distractors": [...], "correct": "..."}}
@@ -10379,6 +10396,10 @@ def _build_cardmaker_fallback_choices(cards):
         # ★ 変更（2026/11/28）：誤答はClaudeが作る方式になったため、デッキ内の解答の種類数による
         #   下限は撤廃した。デッキ内の候補が3件未満の小さなデッキは、即席4択（distractors=[]）を
         #   作れないが、Claudeのプールが作られれば使える（作られなければクライアントは4択にしない）。
+        _label = _label_answer_distractors(correct)
+        if _label:
+            result[cid] = {"distractors": _label, "correct": correct, "candidates": [], "label": True}
+            continue  # 記号だけの答えはAI（Claude・ローカル）に任せない
         ranked = _distractor_shortlist(correct, pool, len(pool)) if pool else []  # ★ 採点は1回だけ。AI用の候補（candidates）にも使い回す
         result[cid] = {"distractors": _pick_distractors(correct, ranked, 3, ranked=True) if len(ranked) >= 3 else [], "correct": correct, "candidates": ranked[:CARDMAKER_AI_SHORTLIST_SIZE]}
     return result
@@ -10444,8 +10465,8 @@ def _cardmaker_generate_choice_cache(guild_id, deck_filename, cards):
         _have_pool = {cid for cid, v in ((_cur or {}).get("cards") or {}).items() if isinstance(v, dict) and v.get("pool")}
         entries = []
         for cid, v in fallback.items():
-            if cid in _have_pool:
-                continue  # Claudeのプールがあるカードはローカルで上書きしない
+            if cid in _have_pool or v.get("label"):
+                continue  # Claudeのプールがあるカード・記号だけの答えのカードはローカルで上書きしない
             card = by_id.get(cid)
             question = str((card or {}).get("question") or "").strip()
             # ★ AIに渡す候補は、即席4択を作るときに採点済みの上位（v["candidates"]）を使い回す
