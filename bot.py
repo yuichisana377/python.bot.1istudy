@@ -8284,7 +8284,8 @@ def _quiz_room_players_json_press_order(room):
         if answered_at is not None:
             return (0, answered_at)
         return (1, -_quiz_display_score(room, p, raw=True))
-    players = sorted(room["players"].values(), key=sort_key)
+    # 途中参加でまだ見学中の人（次の問題から参加）は、この問題の順位表に未回答として載せない
+    players = sorted((p for p in room["players"].values() if p.get("active_from_q", 0) <= room["current_q"]), key=sort_key)
     result = []
     for p in players:
         # ★ 出題中(question)にこれを渡すと、まだ発表前の正誤がバレてしまうため、
@@ -9700,7 +9701,7 @@ def quiz_create():
         if bonus_count < 1:
             return jsonify({"ok": False, "error": "invalid_bonus_count"})
         available = [i for i in range(len(questions)) if i not in challenge_indices]
-        bonus_count = min(bonus_count, len(available))
+        bonus_count = min(bonus_count, len(available), 5)  # ボーナス問題は最大5問まで
         if bonus_mode == "random":
             bonus_indices = set(random.sample(available, bonus_count))
         else:  # "last"
