@@ -10831,7 +10831,7 @@ def _quiz_add_player_locked(room, student_id, nickname):
     prev = (room.get("left_players") or {}).pop(student_id, None)
     if prev is not None:
         prev["active_from_q"] = active_from_q
-        for k in ("cur_answer", "cur_correct", "cur_points", "cur_answered_at"):
+        for k in ("cur_answer", "cur_correct", "cur_points", "cur_answered_at", "cur_challenge_bonus"):
             prev[k] = None
         room["players"][student_id] = prev
         return
@@ -11434,6 +11434,11 @@ def quiz_leave():
         if _quiz_stale_device_locked(room, student_id, data.get("device")):
             return jsonify({"ok": False, "error": "moved_to_other_device"})
         left = room["players"].pop(student_id, None)
+        if left is not None and room.get("state") == "question" and left.get("cur_answer") is not None:
+            # ★ 追加：回答済みのまま正解発表の前に退出しても、その問題を精算する（平均点の分母・連続正解のリセットを避けられないように）
+            left["played_q"] = left.get("played_q", 0) + 1
+            if not left.get("cur_correct"):
+                left["correct_streak"] = 0
         if left is not None:
             room.setdefault("left_players", {})[student_id] = left  # ★ 再参加時に引き継ぐ
         (room.get("guest_accounts") or {}).pop(student_id, None)
