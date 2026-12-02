@@ -9129,7 +9129,10 @@ def _build_deck_questions(guild_id, deck_filenames, num_questions):
     if (len(cards) < 4 or len(unique_answers) < 4) and not (
             cards and all((c.get("_src_deck_filename"), c.get("_src_card_id")) in claude_pools
                           or _card_label_distractors(c) is not None for c in cards)):
-        cards = []  # ★ 変更：全カードにClaudeの誤答プールがあるデッキは、答えの種類が少なくても4択にできる
+        # ★ 変更：Claudeの誤答プールがあるカード・記号の答えのカードは、答えの種類が少なくても4択にできる。
+        #   それ以外のカードだけを外して出題する（混在デッキ全体を失敗させない）
+        cards = [c for c in cards if (c.get("_src_deck_filename"), c.get("_src_card_id")) in claude_pools
+                 or _card_label_distractors(c) is not None]
     if not cards and not order_questions and not fixed_questions:
         return None, "deck_too_small"
     candidates = ([("choice", c) for c in cards] + [("order", q) for q in order_questions]
@@ -10408,8 +10411,9 @@ def _label_answer_distractors(correct):
     for s in _LABEL_ANSWER_SETS:
         if correct in s:
             i = s.index(correct)
-            # 正解を含む連続4文字。E以降は「正解が必ず最後」にならないよう窓の位置を毎回ずらす
-            start = 0 if i < 4 else random.randint(i - 3, min(i, len(s) - 4))
+            # 正解を含む連続4文字（E なら B,C,D,E）。画像に存在する記号だけを使うため、正解より後ろの記号は出さない。
+            # （既知の未解決：E以降は正解が必ず最後に並ぶ）
+            start = 0 if i < 4 else i - 3
             return [ch for ch in s[start:start + 4] if ch != correct]
     return None
 
